@@ -2,14 +2,19 @@
 
 The chat loop hands a channel plaintext and gets back a frame body, and the
 other way round. Each stage of the project is one Channel subclass; the chat
-loop and the framing never change.
+loop and the framing never change. The ``parse_*`` functions split a body into
+its fields. The format is public, so Eve uses them too.
 """
 
 import socket
 from abc import ABC, abstractmethod
+from typing import NamedTuple
+
+from finalproject_messenger.crypto import BLOCK_SIZE, Keys, cbc_decrypt, cbc_encrypt
 
 STAGES = ("0", "1a", "1b", "1c", "2", "3")
 ROLES = ("initiator", "responder")  # Alice is the initiator, Bob the responder
+PSK_STAGES = ("1a",)  # stages that run on a pre-shared key
 
 
 class Reject(Exception):
@@ -44,6 +49,15 @@ class Channel(ABC):
         """
 
 
+def check_text(plaintext: bytes) -> bytes:
+    """Return ``plaintext`` if it is valid UTF-8, else raise Reject."""
+    try:
+        plaintext.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Reject("not valid UTF-8 text") from None
+    return plaintext
+
+
 class PlaintextChannel(Channel):
     """Stage 0: the body is the UTF-8 text itself. No handshake, no protection."""
 
@@ -51,19 +65,64 @@ class PlaintextChannel(Channel):
         return plaintext
 
     def open(self, body: bytes) -> bytes:
+        return check_text(body)
+
+
+# ---------------------------------------------------------------- stage 1a
+
+
+class Frame1a(NamedTuple):
+    iv: bytes
+    ct: bytes
+
+
+def parse_1a(body: bytes) -> Frame1a:
+    """Split ``iv(16) || ct``, where ct is at least one whole block."""
+    iv, ct = body[:BLOCK_SIZE], body[BLOCK_SIZE:]
+    if not ct or len(ct) % BLOCK_SIZE:
+        raise Reject("body is not an IV followed by whole ciphertext blocks")
+    return Frame1a(iv, ct)
+
+
+class EncryptOnlyChannel(Channel):
+    """Stage 1a: body = iv || AES-CBC(k_E, iv, pad(text)).
+
+    Hides the text from a passive Eve. Protects nothing against an active one.
+    """
+
+    def __init__(self, keys: Keys) -> None:
+        self.keys = keys
+
+    def seal(self, plaintext: bytes) -> bytes:
+        iv, ct = cbc_encrypt(self.keys.enc, plaintext)
+        return iv + ct
+
+    def open(self, body: bytes) -> bytes:
+        iv, ct = parse_1a(body)
+        return self.decrypt(iv, ct)
+
+    def decrypt(self, iv: bytes, ct: bytes) -> bytes:
+        """Decrypt and check the text; Reject on bad padding or bad UTF-8."""
         try:
-            body.decode("utf-8")
-        except UnicodeDecodeError:
-            raise Reject("body is not valid UTF-8") from None
-        return body
+            plaintext = cbc_decrypt(self.keys.enc, iv, ct)
+        except ValueError:
+            raise Reject("bad padding") from None
+        return check_text(plaintext)
 
 
-def make_channel(stage: str, role: str) -> Channel:
-    """Return the channel for ``stage`` ("0", "1a", ...) and ``role``."""
+def make_channel(stage: str, role: str, *, psk: Keys | None = None) -> Channel:
+    """Return the channel for ``stage`` ("0", "1a", ...) and ``role``.
+
+    ``psk`` is the pre-shared key, needed at stages 1a to 1c.
+    """
     if stage not in STAGES:
         raise ValueError(f"unknown stage {stage!r}; expected one of {STAGES}")
     if role not in ROLES:
         raise ValueError(f"unknown role {role!r}; expected one of {ROLES}")
     if stage == "0":
         return PlaintextChannel()
+    if stage in PSK_STAGES and psk is None:
+        raise ValueError(f"stage {stage} needs a pre-shared key")
+    if stage == "1a":
+        return EncryptOnlyChannel(psk)
     raise NotImplementedError(f"stage {stage} is not implemented yet")

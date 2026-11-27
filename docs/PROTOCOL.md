@@ -60,7 +60,8 @@ Background for every choice here is in `docs/TEXTBOOK.md`.
 ## Stage 1a: encryption only
 
 Alice and Bob share a 32-byte key `k_E`, loaded from a file both were given in
-advance.
+advance. The file (`keys/psk.bin`, made by `messenger keygen psk`) holds 64 bytes,
+`k_E || k_M`; stage 1a uses only `k_E`, and stages 1b and 1c use both.
 
 ```
 +-----------+--------+---------------------+
@@ -69,8 +70,8 @@ advance.
 ```
 
 - **Send:** choose `iv` uniformly at random; `ct = AES-CBC-Enc(k_E, iv, pad(text))`.
-- **Receive:** `text = unpad(AES-CBC-Dec(k_E, iv, ct))`. Reject on bad padding or
-  invalid UTF-8.
+- **Receive:** `text = unpad(AES-CBC-Dec(k_E, iv, ct))`. Reject a body that is not
+  `iv` followed by at least one whole block, bad padding, or invalid UTF-8.
 
 The IV must be fresh and uniform for every message. Reusing the previous
 ciphertext block as the next IV (chained CBC) is broken.

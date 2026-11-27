@@ -1,17 +1,17 @@
 """Eve: a TCP proxy on the path between Alice and Bob.
 
-Eve only ever sees bytes on the wire. She shares the framing code with the
-honest parties and nothing else: no keys, no channel objects, no memory.
+Eve only ever sees bytes on the wire. She shares the public protocol code with
+the honest parties (framing, frame parsing, the handshake messages), but none of
+their keys or memory.
 
-Each frame she reads goes through an Attack, which decides what to send on.
-A stage's attack on the protocol is one Attack subclass; the proxy is reused.
+Each frame she reads goes through an attack (see attacks.py), which decides
+what to send on and where. The proxy itself is the same at every stage.
 """
 
 import socket
 import threading
-from abc import ABC, abstractmethod
 from collections.abc import Callable
-from typing import Literal
+from typing import Literal, Protocol
 
 from finalproject_messenger.framing import FramingError, recv_frame, send_frame
 
@@ -19,16 +19,21 @@ Direction = Literal["a2b", "b2a"]  # a2b: Alice (client) to Bob (upstream)
 
 LABELS: dict[Direction, str] = {"a2b": "alice -> bob", "b2a": "bob -> alice"}
 SENDERS: dict[Direction, str] = {"a2b": "alice", "b2a": "bob"}
-MODES = ("passive", "tamper", "mitm")
 
 
-def describe(body: bytes) -> str:
-    """Show a frame body as quoted text, or as hex if it is not UTF-8."""
-    try:
-        return repr(body.decode("utf-8"))  # repr keeps control bytes harmless
-    except UnicodeDecodeError:
-        preview = body[:32].hex(" ")
-        return f"<not UTF-8> {preview}{' ...' if len(body) > 32 else ''}"
+def other(direction: Direction) -> Direction:
+    """The opposite direction: where a reflected frame goes."""
+    return "b2a" if direction == "a2b" else "a2b"
+
+
+class FrameHandler(Protocol):
+    """What the proxy needs from an attack."""
+
+    def on_frame(
+        self, direction: Direction, body: bytes
+    ) -> list[tuple[Direction, bytes]]:
+        """Return the frames to send on, each with the direction to send it in."""
+        ...
 
 
 class Console:
@@ -50,89 +55,14 @@ class Console:
         """A status line: connections opening and closing."""
         self.write(f"eve: {text}")
 
-    def saw(self, direction: Direction, body: bytes) -> None:
-        """A frame Eve observed on the wire."""
-        prefix = self._paint(self._DIM, f"[{LABELS[direction]}] {len(body)} bytes: ")
-        self.write(prefix + self._paint(self._BOLD, describe(body)))
+    def saw(self, direction: Direction, size: int, description: str) -> None:
+        """A frame Eve observed on the wire, already broken into its fields."""
+        prefix = self._paint(self._DIM, f"[{LABELS[direction]}] {size} bytes: ")
+        self.write(prefix + self._paint(self._BOLD, description))
 
     def act(self, direction: Direction, text: str) -> None:
         """Something Eve did to the traffic."""
         self.write(self._paint(self._RED, f"[{LABELS[direction]}] EVE {text}"))
-
-
-class Attack(ABC):
-    """What Eve does with each frame she intercepts."""
-
-    def __init__(self, console: Console) -> None:
-        self.console = console
-
-    @abstractmethod
-    def on_frame(
-        self, direction: Direction, body: bytes
-    ) -> list[tuple[Direction, bytes]]:
-        """Handle one intercepted frame body travelling in ``direction``.
-
-        Returns the frames to send on, each with the direction to send it in.
-        ``[(direction, body)]`` forwards unchanged, ``[]`` drops the frame, and
-        longer lists replay or inject. Using the other direction reflects a
-        frame back to its sender.
-        """
-
-
-class PassiveAttack(Attack):
-    """Forward everything unchanged and print what goes past."""
-
-    def on_frame(
-        self, direction: Direction, body: bytes
-    ) -> list[tuple[Direction, bytes]]:
-        self.console.saw(direction, body)
-        return [(direction, body)]
-
-
-class ReplaceAttack(Attack):
-    """Stage 0 tamper: substitute text in every frame, in both directions.
-
-    Replacements are applied in the order given.
-    """
-
-    def __init__(self, console: Console, replacements: list[tuple[str, str]]) -> None:
-        super().__init__(console)
-        self.replacements = [(old.encode(), new.encode()) for old, new in replacements]
-
-    def on_frame(
-        self, direction: Direction, body: bytes
-    ) -> list[tuple[Direction, bytes]]:
-        self.console.saw(direction, body)
-        rewritten = body
-        for old, new in self.replacements:
-            rewritten = rewritten.replace(old, new)
-        if rewritten != body:
-            self.console.act(
-                direction, f"REWROTE {describe(body)} -> {describe(rewritten)}"
-            )
-        return [(direction, rewritten)]
-
-
-def make_attack(
-    stage: str, mode: str, replacements: list[tuple[str, str]], console: Console
-) -> Attack:
-    """Return Eve's attack for ``stage`` and ``mode``, or raise ValueError."""
-    if stage != "0":
-        raise NotImplementedError(f"Eve has no attacks for stage {stage} yet")
-    if replacements and mode != "tamper":
-        raise ValueError("--replace only applies to --mode tamper")
-    if mode == "passive":
-        return PassiveAttack(console)
-    if mode == "tamper":
-        if not replacements:
-            raise ValueError("--mode tamper at stage 0 needs at least one --replace")
-        return ReplaceAttack(console, replacements)
-    if mode == "mitm":
-        raise ValueError(
-            "--mode mitm is not available at stage 0: there is no handshake to "
-            "intercept, and tamper already rewrites everything"
-        )
-    raise ValueError(f"unknown mode {mode!r}; expected one of {MODES}")
 
 
 def listen(address: tuple[str, int]) -> socket.socket:
@@ -147,7 +77,7 @@ def listen(address: tuple[str, int]) -> socket.socket:
 def run_proxy(
     listener: socket.socket,
     upstream: tuple[str, int],
-    attack: Attack,
+    attack: FrameHandler,
     console: Console,
 ) -> None:
     """Accept one client, connect to ``upstream`` and relay through ``attack``.
@@ -175,7 +105,7 @@ class _Relay:
         self,
         client: socket.socket,
         server: socket.socket,
-        attack: Attack,
+        attack: FrameHandler,
         console: Console,
     ) -> None:
         self.attack = attack

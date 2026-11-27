@@ -1,27 +1,80 @@
-"""Tests for the channel layer."""
+"""Tests for the channel classes, one stage at a time."""
+
+import secrets
 
 import pytest
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from finalproject_messenger.channel import PlaintextChannel, Reject, make_channel
+from finalproject_messenger.attacks import flip_iv, iv_delta
+from finalproject_messenger.channel import (
+    EncryptOnlyChannel,
+    PlaintextChannel,
+    Reject,
+    make_channel,
+)
+
+MESSAGES = [b"", b"hi", b"exactly 16 bytes", "pay bob 100 usd ✓".encode()]
 
 
 def test_plaintext_round_trip():
     channel = PlaintextChannel()
-    message = "pay bob 100 usd ✓".encode()
-    assert channel.open(channel.seal(message)) == message
+    for message in MESSAGES:
+        assert channel.open(channel.seal(message)) == message
 
 
 def test_plaintext_rejects_invalid_utf8():
-    with pytest.raises(Reject) as info:
+    with pytest.raises(Reject, match="UTF-8"):
         PlaintextChannel().open(b"\xff\xfe")
-    assert "UTF-8" in info.value.reason
 
 
-def test_make_channel():
+def test_make_channel(psk):
     assert isinstance(make_channel("0", "initiator"), PlaintextChannel)
-    with pytest.raises(NotImplementedError, match="stage 1a"):
+    assert isinstance(make_channel("1a", "initiator", psk=psk), EncryptOnlyChannel)
+    with pytest.raises(ValueError, match="pre-shared key"):
         make_channel("1a", "initiator")
     with pytest.raises(ValueError):
         make_channel("9", "initiator")
     with pytest.raises(ValueError):
         make_channel("0", "eve")
+
+
+# ---------------------------------------------------------------- stage 1a
+
+
+def test_1a_round_trip_both_directions(psk):
+    alice = make_channel("1a", "initiator", psk=psk)
+    bob = make_channel("1a", "responder", psk=psk)
+    for message in MESSAGES:
+        assert bob.open(alice.seal(message)) == message
+        assert alice.open(bob.seal(message)) == message
+
+
+def test_1a_fresh_iv_every_message(psk):
+    channel = EncryptOnlyChannel(psk)
+    assert channel.seal(b"same") != channel.seal(b"same")
+
+
+def test_1a_rejects_malformed_bodies(psk):
+    channel = EncryptOnlyChannel(psk)
+    body = channel.seal(b"hello")
+    for bad in [b"", body[:16], body[:-1], body + b"x"]:
+        with pytest.raises(Reject):
+            channel.open(bad)
+
+
+def test_1a_rejects_bad_padding(psk):
+    iv = secrets.token_bytes(16)
+    encryptor = Cipher(algorithms.AES(psk.enc), modes.CBC(iv)).encryptor()
+    ct = encryptor.update(b"last byte is 0:\x00") + encryptor.finalize()
+    with pytest.raises(Reject, match="padding"):
+        EncryptOnlyChannel(psk).open(iv + ct)
+
+
+def test_1a_iv_flip_gives_exactly_the_wanted_first_block(psk):
+    """Known answer: Dec(c_1) XOR (iv XOR delta) = m_1 XOR delta = want."""
+    channel = EncryptOnlyChannel(psk)
+    known, want = "pay bob 100 usd", "pay eve 900 usd"
+    body = channel.seal(known.encode())
+    tampered = flip_iv(body, 0, iv_delta(known, want))
+    assert tampered[16:] == body[16:]  # the ciphertext is untouched
+    assert channel.open(tampered) == want.encode()

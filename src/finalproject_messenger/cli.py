@@ -1,16 +1,19 @@
-"""Command line: ``messenger bob``, ``messenger alice`` and ``messenger eve``."""
+"""Command line: ``messenger bob|alice|eve|keygen``."""
 
 import argparse
 import os
 import socket
 import sys
+from pathlib import Path
 
-from finalproject_messenger import eve
-from finalproject_messenger.channel import STAGES, make_channel
+from finalproject_messenger import attacks, eve
+from finalproject_messenger.channel import PSK_STAGES, STAGES, Channel, make_channel
+from finalproject_messenger.crypto import Keys, generate_psk, load_psk
 from finalproject_messenger.peer import listen, run_session
 
 DEFAULT_BOB = ("127.0.0.1", 9000)
 DEFAULT_EVE = ("127.0.0.1", 9001)
+DEFAULT_PSK = Path("keys/psk.bin")
 
 
 def say(text: str) -> None:
@@ -30,8 +33,35 @@ def show(address: tuple[str, int]) -> str:
     return f"{address[0]}:{address[1]}"
 
 
+def write_new_file(path: Path, data: bytes, force: bool) -> None:
+    """Write a secret file readable only by its owner; refuse to overwrite."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if force else os.O_EXCL)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except FileExistsError:
+        raise ValueError(f"{path} already exists; pass --force to replace it") from None
+    with os.fdopen(fd, "wb") as file:
+        file.write(data)
+
+
+def read_psk(path: Path, stage: str) -> Keys:
+    if not path.exists():
+        raise ValueError(
+            f"stage {stage} needs the pre-shared key file {path}; create it with "
+            f"`messenger keygen psk --out {path}` and give Alice and Bob a copy"
+        )
+    return load_psk(path)
+
+
+def channel_for(args: argparse.Namespace, role: str) -> Channel:
+    """Load the key material the stage needs and build the channel."""
+    psk = read_psk(args.psk, args.stage) if args.stage in PSK_STAGES else None
+    return make_channel(args.stage, role, psk=psk)
+
+
 def run_bob(args: argparse.Namespace) -> None:
-    channel = make_channel(args.stage, "responder")
+    channel = channel_for(args, "responder")
     with listen(args.listen) as listener:
         say(f"bob: stage {args.stage}, listening on {show(args.listen)}")
         conn, address = listener.accept()
@@ -41,7 +71,7 @@ def run_bob(args: argparse.Namespace) -> None:
 
 
 def run_alice(args: argparse.Namespace) -> None:
-    channel = make_channel(args.stage, "initiator")
+    channel = channel_for(args, "initiator")
     with socket.create_connection(args.connect) as conn:
         say(f"alice: stage {args.stage}, connected to {show(args.connect)}")
         run_session(conn, channel, sys.stdin, say, peer_name="bob")
@@ -50,13 +80,25 @@ def run_alice(args: argparse.Namespace) -> None:
 def run_eve(args: argparse.Namespace) -> None:
     color = sys.stdout.isatty() and not args.no_color and not os.environ.get("NO_COLOR")
     console = eve.Console(say, color)
-    attack = eve.make_attack(args.stage, args.mode, args.replace or [], console)
+    attack = attacks.make_attack(
+        args.stage,
+        args.mode,
+        console,
+        replace=args.replace,
+        known=args.known,
+        want=args.want,
+    )
     with eve.listen(args.listen) as listener:
         console.info(
             f"stage {args.stage}, mode {args.mode}, listening on "
             f"{show(args.listen)}, upstream {show(args.upstream)}"
         )
         eve.run_proxy(listener, args.upstream, attack, console)
+
+
+def run_keygen_psk(args: argparse.Namespace) -> None:
+    write_new_file(args.out, generate_psk(), args.force)
+    say(f"wrote a fresh pre-shared key (k_E || k_M, 64 bytes) to {args.out}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -70,35 +112,53 @@ def build_parser() -> argparse.ArgumentParser:
         sub.add_argument("--stage", choices=STAGES, default="0")
         return sub
 
+    def add_address(
+        sub: argparse.ArgumentParser, flag: str, default: tuple[str, int]
+    ) -> None:
+        sub.add_argument(flag, type=parse_address, metavar="HOST:PORT", default=default)
+
+    def add_keys(sub: argparse.ArgumentParser) -> None:
+        sub.add_argument(
+            "--psk",
+            type=Path,
+            default=DEFAULT_PSK,
+            help=f"pre-shared key file (stages {', '.join(PSK_STAGES)})",
+        )
+
     bob = add_role("bob", "listen for Alice and chat")
-    bob.add_argument(
-        "--listen", type=parse_address, metavar="HOST:PORT", default=DEFAULT_BOB
-    )
+    add_address(bob, "--listen", DEFAULT_BOB)
+    add_keys(bob)
     bob.set_defaults(run=run_bob)
 
     alice = add_role("alice", "connect to Bob (or to Eve) and chat")
-    alice.add_argument(
-        "--connect", type=parse_address, metavar="HOST:PORT", default=DEFAULT_BOB
-    )
+    add_address(alice, "--connect", DEFAULT_BOB)
+    add_keys(alice)
     alice.set_defaults(run=run_alice)
 
     eve_parser = add_role("eve", "sit between Alice and Bob")
-    eve_parser.add_argument(
-        "--listen", type=parse_address, metavar="HOST:PORT", default=DEFAULT_EVE
-    )
-    eve_parser.add_argument(
-        "--upstream", type=parse_address, metavar="HOST:PORT", default=DEFAULT_BOB
-    )
-    eve_parser.add_argument("--mode", choices=eve.MODES, default="passive")
+    add_address(eve_parser, "--listen", DEFAULT_EVE)
+    add_address(eve_parser, "--upstream", DEFAULT_BOB)
+    eve_parser.add_argument("--mode", choices=attacks.MODES, default="passive")
     eve_parser.add_argument(
         "--replace",
         nargs=2,
         action="append",
         metavar=("OLD", "NEW"),
-        help="tamper mode: replace OLD with NEW in every frame (repeatable)",
+        help="replace OLD with NEW in the text (repeatable)",
     )
+    eve_parser.add_argument(
+        "--known", help="IV flip: the first 16 bytes Eve believes Alice sends"
+    )
+    eve_parser.add_argument("--want", help="IV flip: what Eve wants Bob to see")
     eve_parser.add_argument("--no-color", action="store_true")
     eve_parser.set_defaults(run=run_eve)
+
+    keygen = roles.add_parser("keygen", help="generate key material")
+    kinds = keygen.add_subparsers(dest="kind", required=True)
+    psk = kinds.add_parser("psk", help="pre-shared key for stages 1a to 1c")
+    psk.add_argument("--out", type=Path, default=DEFAULT_PSK)
+    psk.add_argument("--force", action="store_true", help="replace an existing file")
+    psk.set_defaults(run=run_keygen_psk)
     return parser
 
 

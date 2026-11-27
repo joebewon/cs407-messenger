@@ -49,3 +49,28 @@ uv run messenger alice --stage 0 --connect 127.0.0.1:9001
 
 Eve's output is coloured: red for what she does, dim for what she observes.
 Pass `--no-color` or set `NO_COLOR` to turn colour off.
+
+## Stage 1a (AES-CBC, pre-shared key)
+
+Once, before the demo (Alice and Bob both read `keys/psk.bin`; Eve never does):
+
+```sh
+uv run messenger keygen psk
+```
+
+Beat 1, passive: Eve sees only `iv` and `ct`.
+
+```sh
+uv run messenger bob   --stage 1a
+uv run messenger eve   --stage 1a --mode passive
+uv run messenger alice --stage 1a --connect 127.0.0.1:9001
+```
+
+Beat 2, tamper: Eve flips IV bits. Alice types `pay bob 100 usd`; Bob shows
+`pay eve 900 usd` with no warning.
+
+```sh
+uv run messenger bob   --stage 1a
+uv run messenger eve   --stage 1a --mode tamper --known "pay bob 100 usd" --want "pay eve 900 usd"
+uv run messenger alice --stage 1a --connect 127.0.0.1:9001
+```
