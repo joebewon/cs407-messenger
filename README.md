@@ -1,0 +1,51 @@
+# CS 407 break-then-fix messenger
+
+Alice and Bob chat over raw TCP while Eve, a proxy on the path, attacks each
+stage of the protocol; each later stage adds a fix from the course. The plan is in
+[docs/PLAN.md](docs/PLAN.md), the wire format per stage in
+[docs/PROTOCOL.md](docs/PROTOCOL.md), and the theory in
+[docs/TEXTBOOK.md](docs/TEXTBOOK.md).
+
+## Setup
+
+```sh
+uv sync
+uv run pytest -q
+```
+
+## Stage 0 (plaintext)
+
+Each command runs in its own terminal. Type a line and press Enter to send it;
+Ctrl-D ends your input, and the session ends when the other side hangs up.
+
+### Direct: Alice to Bob
+
+```sh
+uv run messenger bob   --stage 0 --listen 127.0.0.1:9000
+uv run messenger alice --stage 0 --connect 127.0.0.1:9000
+```
+
+### Through Eve, passive
+
+Eve forwards everything and prints each frame. Start Bob, then Eve, then point
+Alice at Eve's port:
+
+```sh
+uv run messenger bob   --stage 0 --listen 127.0.0.1:9000
+uv run messenger eve   --stage 0 --listen 127.0.0.1:9001 --upstream 127.0.0.1:9000 --mode passive
+uv run messenger alice --stage 0 --connect 127.0.0.1:9001
+```
+
+### Through Eve, tamper
+
+Eve rewrites text in transit. If Alice sends `pay bob 100 usd`, Bob sees
+`pay eve 900 usd`:
+
+```sh
+uv run messenger bob   --stage 0 --listen 127.0.0.1:9000
+uv run messenger eve   --stage 0 --listen 127.0.0.1:9001 --upstream 127.0.0.1:9000 --mode tamper --replace bob eve --replace 100 900
+uv run messenger alice --stage 0 --connect 127.0.0.1:9001
+```
+
+Eve's output is coloured: red for what she does, dim for what she observes.
+Pass `--no-color` or set `NO_COLOR` to turn colour off.
