@@ -192,14 +192,18 @@ class Replay(Attack):
 
 
 class Reflect(Attack):
-    """Forward each alice -> bob frame, and also send a copy back to Alice."""
+    """Send a copy of each alice -> bob frame back to Alice, then forward it.
+
+    The copy goes first: once Bob has the frame he may finish and hang up, and
+    then the line to Alice could be closed before the copy is sent.
+    """
 
     def on_frame(self, direction: Direction, body: bytes) -> Out:
         self.observe(direction, body)
         if direction != "a2b":
             return [(direction, body)]
         self.console.act(direction, "REFLECTED that frame back to alice as well")
-        return [(direction, body), (other(direction), body)]
+        return [(other(direction), body), (direction, body)]
 
 
 class Drop(Attack):
