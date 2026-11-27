@@ -9,7 +9,14 @@ from typing import NamedTuple
 
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
-from finalproject_messenger.crypto import SHARE_SIZE, Keys, derive_keys, dh_shared
+from finalproject_messenger.crypto import (
+    SHARE_SIZE,
+    SIG_SIZE,
+    Keys,
+    derive_keys,
+    dh_shared,
+    verify,
+)
 from finalproject_messenger.framing import FramingError, recv_frame
 
 # Type bytes: the first byte of every frame body from stage 2 on.
@@ -20,6 +27,10 @@ DATA = b"\x10"
 NAMES = {HELLO: "HELLO", HELLO_REPLY: "HELLO_REPLY", FINISH: "FINISH", DATA: "DATA"}
 
 KEYS_INFO_V2 = b"cs407-messenger/v2/keys"
+KEYS_INFO_V3 = b"cs407-messenger/v3/keys"
+RESPONDER_LABEL = b"cs407-messenger/v3/responder"  # what sig_B is over
+INITIATOR_LABEL = b"cs407-messenger/v3/initiator"  # what sig_A is over
+KEY_LENGTH_SIZE = 2  # a public key travels as len(2) || DER
 
 
 class HandshakeError(Exception):
@@ -71,3 +82,90 @@ def session_keys(
     except ValueError as error:
         raise HandshakeError(f"bad key share: {error}") from None
     return derive_keys(z, salt=a + b, info=info)
+
+
+# ---------------------------------------------------------------- stage 3
+
+
+class AuthHello(NamedTuple):
+    """Stage 3 HELLO: ``0x01 || A(32) || len(2) || pk_A``."""
+
+    type: bytes
+    share: bytes
+    pk: bytes
+
+
+class AuthReply(NamedTuple):
+    """Stage 3 HELLO_REPLY: ``0x02 || B(32) || len(2) || pk_B || sig_B(384)``."""
+
+    type: bytes
+    share: bytes
+    pk: bytes
+    sig: bytes
+
+
+class Finish(NamedTuple):
+    """Stage 3 FINISH: ``0x03 || sig_A(384)``."""
+
+    type: bytes
+    sig: bytes
+
+
+def encode_key(der: bytes) -> bytes:
+    """A public key on the wire: ``len(2) || DER``."""
+    return len(der).to_bytes(KEY_LENGTH_SIZE, "big") + der
+
+
+def split_share_and_key(body: bytes, kind: bytes) -> tuple[bytes, bytes, bytes]:
+    """Split ``type || share(32) || len(2) || DER || rest``; return share, DER, rest."""
+    check_type(body, kind)
+    start = 1 + SHARE_SIZE + KEY_LENGTH_SIZE
+    if len(body) < start:
+        raise HandshakeError(f"{name(kind)} is too short")
+    length = int.from_bytes(body[1 + SHARE_SIZE : start], "big")
+    if len(body) < start + length:
+        raise HandshakeError(f"{name(kind)} is too short for its public key")
+    return (
+        body[1 : 1 + SHARE_SIZE],
+        body[start : start + length],
+        body[start + length :],
+    )
+
+
+def parse_auth_hello(body: bytes) -> AuthHello:
+    share, pk, rest = split_share_and_key(body, HELLO)
+    if rest:
+        raise HandshakeError("HELLO has trailing bytes")
+    return AuthHello(HELLO, share, pk)
+
+
+def parse_auth_reply(body: bytes) -> AuthReply:
+    share, pk, sig = split_share_and_key(body, HELLO_REPLY)
+    if len(sig) != SIG_SIZE:
+        raise HandshakeError(f"HELLO_REPLY signature must be {SIG_SIZE} bytes")
+    return AuthReply(HELLO_REPLY, share, pk, sig)
+
+
+def parse_finish(body: bytes) -> Finish:
+    check_type(body, FINISH)
+    if len(body) != 1 + SIG_SIZE:
+        raise HandshakeError(f"FINISH must be {1 + SIG_SIZE} bytes")
+    return Finish(FINISH, body[1:])
+
+
+def transcript(label: bytes, a: bytes, b: bytes, fp_a: bytes, fp_b: bytes) -> bytes:
+    """The signed message: ``label || A || B || fp_A || fp_B``."""
+    return label + a + b + fp_a + fp_b
+
+
+def check_signature(pk: bytes, sig: bytes, message: bytes) -> None:
+    """Abort unless ``sig`` is a valid signature on ``message`` under ``pk``."""
+    try:
+        valid = verify(pk, sig, message)
+    except ValueError as error:
+        raise HandshakeError(f"bad public key from the peer: {error}") from None
+    if not valid:
+        raise HandshakeError(
+            "bad signature: the peer's signature does not match the handshake "
+            "as we saw it"
+        )

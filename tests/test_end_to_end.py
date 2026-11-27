@@ -198,3 +198,58 @@ def test_stage2_mitm_reads_and_rewrites_everything():
     assert any(f"READ plaintext {PAY!r}" in line for line in log)
     assert any("READ plaintext 'hello alice'" in line for line in log)
     assert any("REWROTE" in line for line in log)
+
+
+# ---------------------------------------------------------------- stage 3
+
+
+def parties3(identities, fingerprints):
+    def channel(role, me, peer):
+        return make_channel(
+            "3", role, identity=identities[me], peer_fingerprint=fingerprints[peer]
+        )
+
+    alice = Party("bob", channel("initiator", "alice", "bob"), [PAY])
+    bob = Party("alice", channel("responder", "bob", "alice"), ["hello alice"])
+    return alice, bob
+
+
+def test_stage3_direct(identities, fingerprints):
+    alice, bob = parties3(identities, fingerprints)
+    run_chat(alice, bob)
+    assert bob.messages == [PAY]
+    assert alice.messages == ["hello alice"]
+
+
+def test_stage3_passive_eve_learns_nothing(identities, fingerprints):
+    alice, bob = parties3(identities, fingerprints)
+    log = run_chat(alice, bob, eve("3", "passive"))
+    assert bob.messages == [PAY]
+    assert alice.messages == ["hello alice"]
+    assert any("type[1]=02  share[32]=" in line and "sig[384]=" in line for line in log)
+    assert any("type[1]=03  sig[384]=" in line for line in log)
+    assert not any(PAY in line or "hello alice" in line for line in log)
+
+
+def assert_nothing_accepted(alice, bob):
+    assert alice.messages == bob.messages == []
+    assert alice.rejections == bob.rejections == []
+    assert not any("no more messages" in line for line in alice.output + bob.output)
+
+
+def test_stage3_mitm_swapping_shares_aborts_on_bad_signature(identities, fingerprints):
+    alice, bob = parties3(identities, fingerprints)
+    log = run_chat(alice, bob, eve("3", "mitm"))
+    assert "bad signature" in alice.handshake_failure
+    assert bob.handshake_failure is not None
+    assert_nothing_accepted(alice, bob)
+    assert any("SWAPPED bob's share" in line for line in log)
+
+
+def test_stage3_mitm_with_eves_own_key_aborts_on_fingerprint(identities, fingerprints):
+    alice, bob = parties3(identities, fingerprints)
+    log = run_chat(alice, bob, eve("3", "mitm", identity=identities["eve"]))
+    assert "fingerprint mismatch" in alice.handshake_failure
+    assert "fingerprint mismatch" in bob.handshake_failure
+    assert_nothing_accepted(alice, bob)
+    assert any("signed with MY key" in line for line in log)

@@ -165,3 +165,46 @@ uv run messenger bob   --stage 2
 uv run messenger eve   --stage 2 --mode mitm --replace bob eve --replace 100 900
 uv run messenger alice --stage 2 --connect 127.0.0.1:9001
 ```
+
+## Stage 3 (signed handshake, pinned fingerprints)
+
+Once, before the demo. Each command prints a fingerprint; read Alice's and Bob's
+aloud and type them into the other's command below (spaces are fine inside the
+quotes). `uv run messenger fingerprint keys/alice.pem` prints one again.
+
+```sh
+uv run messenger keygen identity --name alice
+uv run messenger keygen identity --name bob
+uv run messenger keygen identity --name eve
+```
+
+Below, `FP_ALICE` and `FP_BOB` stand for those fingerprints. Alice types
+`pay bob 100 usd`, Bob types `hello alice`.
+
+Beat 1, passive: Eve sees shares, public keys, signatures, then opaque DATA
+frames; the chat works.
+
+```sh
+uv run messenger bob   --stage 3 --identity keys/bob.pem --peer-fingerprint "FP_ALICE"
+uv run messenger eve   --stage 3 --mode passive
+uv run messenger alice --stage 3 --identity keys/alice.pem --peer-fingerprint "FP_BOB" --connect 127.0.0.1:9001
+```
+
+Beat 2, mitm swapping the shares: Alice prints `handshake failed: bad signature`
+and hangs up; Bob prints `handshake failed: connection closed during the
+handshake`. No message is shown on either side.
+
+```sh
+uv run messenger bob   --stage 3 --identity keys/bob.pem --peer-fingerprint "FP_ALICE"
+uv run messenger eve   --stage 3 --mode mitm
+uv run messenger alice --stage 3 --identity keys/alice.pem --peer-fingerprint "FP_BOB" --connect 127.0.0.1:9001
+```
+
+Beat 3, mitm with Eve's own key: Eve signs everything with `keys/eve.pem`. Both
+Alice and Bob print `handshake failed: fingerprint mismatch`.
+
+```sh
+uv run messenger bob   --stage 3 --identity keys/bob.pem --peer-fingerprint "FP_ALICE"
+uv run messenger eve   --stage 3 --mode mitm --identity keys/eve.pem
+uv run messenger alice --stage 3 --identity keys/alice.pem --peer-fingerprint "FP_BOB" --connect 127.0.0.1:9001
+```

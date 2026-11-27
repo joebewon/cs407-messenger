@@ -10,6 +10,8 @@ import socket
 from abc import ABC, abstractmethod
 from typing import NamedTuple
 
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
+
 from finalproject_messenger.crypto import (
     BLOCK_SIZE,
     TAG_SIZE,
@@ -17,18 +19,33 @@ from finalproject_messenger.crypto import (
     cbc_decrypt,
     cbc_encrypt,
     dh_keypair,
+    fingerprint,
+    format_fingerprint,
     mac,
     mac_ok,
+    public_der,
+    sign,
 )
 from finalproject_messenger.framing import send_frame
 from finalproject_messenger.handshake import (
     DATA,
+    FINISH,
     HELLO,
     HELLO_REPLY,
+    INITIATOR_LABEL,
     KEYS_INFO_V2,
+    KEYS_INFO_V3,
+    RESPONDER_LABEL,
+    HandshakeError,
+    check_signature,
+    encode_key,
+    parse_auth_hello,
+    parse_auth_reply,
+    parse_finish,
     parse_hello,
     recv_handshake,
     session_keys,
+    transcript,
 )
 
 STAGES = ("0", "1a", "1b", "1c", "2", "3")
@@ -281,10 +298,75 @@ class DHChannel(SessionChannel):
         self.keys = session_keys(secret, peer, a, b, self.INFO)
 
 
-def make_channel(stage: str, role: str, *, psk: Keys | None = None) -> Channel:
+# ---------------------------------------------------------------- stage 3
+
+
+class AuthChannel(DHChannel):
+    """Stage 3: the stage 2 handshake, signed with RSA-PSS, keys pinned.
+
+    HELLO = A || pk_A, HELLO_REPLY = B || pk_B || sig_B, FINISH = sig_A, where
+    each sig is over label || A || B || fp_A || fp_B, and fp = SHA-256(pk).
+    Data frames are exactly as in stage 2.
+    """
+
+    INFO = KEYS_INFO_V3
+
+    def __init__(
+        self, role: str, identity: RSAPrivateKey, peer_fingerprint: bytes
+    ) -> None:
+        super().__init__(role)
+        self.identity = identity  # our long-term signing key
+        self.pk = public_der(identity)  # our public key, as sent
+        self.peer_fingerprint = peer_fingerprint  # pinned, given out of band
+
+    def check_peer(self, pk: bytes) -> bytes:
+        """Return SHA-256(pk) if it is the pinned fingerprint, else abort."""
+        fp = fingerprint(pk)
+        if fp != self.peer_fingerprint:
+            raise HandshakeError(
+                f"fingerprint mismatch: the peer's key is {format_fingerprint(fp)}"
+                f", but the pinned one is {format_fingerprint(self.peer_fingerprint)}"
+            )
+        return fp
+
+    def handshake(self, sock: socket.socket) -> None:
+        secret, share = dh_keypair()
+        if self.role == "initiator":
+            send_frame(sock, HELLO + share + encode_key(self.pk))
+            reply = parse_auth_reply(recv_handshake(sock))
+            a, b, peer = share, reply.share, reply.share
+            fp_a = fingerprint(self.pk)
+            fp_b = self.check_peer(reply.pk)  # 1. Bob's key is the pinned one
+            signed = transcript(RESPONDER_LABEL, a, b, fp_a, fp_b)
+            check_signature(reply.pk, reply.sig, signed)  # 2. Bob saw what we saw
+            signed = transcript(INITIATOR_LABEL, a, b, fp_a, fp_b)
+            send_frame(sock, FINISH + sign(self.identity, signed))  # 3. FINISH
+        else:
+            hello = parse_auth_hello(recv_handshake(sock))
+            a, b, peer = hello.share, share, hello.share
+            fp_a, fp_b = fingerprint(hello.pk), fingerprint(self.pk)
+            signed = transcript(RESPONDER_LABEL, a, b, fp_a, fp_b)
+            reply = HELLO_REPLY + share + encode_key(self.pk)
+            send_frame(sock, reply + sign(self.identity, signed))
+            finish = parse_finish(recv_handshake(sock))
+            self.check_peer(hello.pk)  # 1. Alice's key is the pinned one
+            signed = transcript(INITIATOR_LABEL, a, b, fp_a, fp_b)
+            check_signature(hello.pk, finish.sig, signed)  # 2. Alice saw it too
+        self.keys = session_keys(secret, peer, a, b, self.INFO)
+
+
+def make_channel(
+    stage: str,
+    role: str,
+    *,
+    psk: Keys | None = None,
+    identity: RSAPrivateKey | None = None,
+    peer_fingerprint: bytes | None = None,
+) -> Channel:
     """Return the channel for ``stage`` ("0", "1a", ...) and ``role``.
 
-    ``psk`` is the pre-shared key, needed at stages 1a to 1c.
+    ``psk`` is the pre-shared key, needed at stages 1a to 1c. Stage 3 needs our
+    own ``identity`` key and the pinned ``peer_fingerprint``.
     """
     if stage not in STAGES:
         raise ValueError(f"unknown stage {stage!r}; expected one of {STAGES}")
@@ -302,4 +384,6 @@ def make_channel(stage: str, role: str, *, psk: Keys | None = None) -> Channel:
         return SessionChannel(psk, role)
     if stage == "2":
         return DHChannel(role)
-    raise NotImplementedError(f"stage {stage} is not implemented yet")
+    if identity is None or peer_fingerprint is None:
+        raise ValueError("stage 3 needs an identity key and the peer's fingerprint")
+    return AuthChannel(role, identity, peer_fingerprint)

@@ -9,6 +9,8 @@ import threading
 from abc import ABC, abstractmethod
 from typing import NamedTuple
 
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
+
 from finalproject_messenger.channel import (
     DHChannel,
     Reject,
@@ -17,16 +19,32 @@ from finalproject_messenger.channel import (
     parse_1c,
     parse_data,
 )
-from finalproject_messenger.crypto import BLOCK_SIZE, Keys, dh_keypair
+from finalproject_messenger.crypto import (
+    BLOCK_SIZE,
+    Keys,
+    dh_keypair,
+    fingerprint,
+    format_fingerprint,
+    public_der,
+    sign,
+)
 from finalproject_messenger.eve import Console, Direction, other
 from finalproject_messenger.handshake import (
     DATA,
+    FINISH,
     HELLO,
     HELLO_REPLY,
+    INITIATOR_LABEL,
     KEYS_INFO_V2,
+    RESPONDER_LABEL,
     HandshakeError,
+    encode_key,
+    parse_auth_hello,
+    parse_auth_reply,
+    parse_finish,
     parse_hello,
     session_keys,
+    transcript,
 )
 
 MODES = ("passive", "tamper", "replay", "reflect", "drop", "mitm")
@@ -37,6 +55,7 @@ AVAILABLE = {
     "1b": FRAME_ATTACKS,
     "1c": FRAME_ATTACKS,
     "2": ("passive", "mitm"),
+    "3": ("passive", "mitm"),
 }
 WAIT = 30.0  # seconds Eve waits for her handshake with Bob before giving up
 
@@ -48,7 +67,25 @@ def parse_stage2(body: bytes) -> NamedTuple:
     return parse_hello(body, body[:1] if body[:1] == HELLO_REPLY else HELLO)
 
 
-PARSERS = {"1a": parse_1a, "1b": parse_1b, "1c": parse_1c, "2": parse_stage2}
+def parse_stage3(body: bytes) -> NamedTuple:
+    """Split any stage 3 frame by its type byte."""
+    kind = body[:1]
+    if kind == DATA:
+        return parse_data(body)
+    if kind == HELLO_REPLY:
+        return parse_auth_reply(body)
+    if kind == FINISH:
+        return parse_finish(body)
+    return parse_auth_hello(body)
+
+
+PARSERS = {
+    "1a": parse_1a,
+    "1b": parse_1b,
+    "1c": parse_1c,
+    "2": parse_stage2,
+    "3": parse_stage3,
+}
 IV_OFFSET = {"1a": 0, "1b": 0, "1c": 1 + 8}  # where the IV starts: after dir, seq
 
 Out = list[tuple[Direction, bytes]]  # frames to send on, with their directions
@@ -297,6 +334,86 @@ class ManInTheMiddle(Attack):
         return [(direction, target.seal(rewritten))]
 
 
+class SignedManInTheMiddle(Attack):
+    """Stage 3: the stage 2 attack against the signed handshake. It fails.
+
+    Variant A (no identity): swap both shares for Eve's own, but forward the
+    real public keys and signatures. Alice's check of sig_B fails, because Bob
+    signed his view (E2, B), not hers (A, E1).
+
+    Variant B (Eve's own identity): also put Eve's public key in place of each
+    party's and sign each view with Eve's key. The signatures verify, but Eve's
+    fingerprint is not the pinned one, so both sides abort.
+
+    Anything after the handshake is forwarded unchanged: Eve has no keys for it.
+    """
+
+    def __init__(self, console: Console, identity: RSAPrivateKey | None) -> None:
+        super().__init__(console, "3")
+        self.identity = identity
+        self.pk = public_der(identity) if identity else None
+
+    def on_frame(self, direction: Direction, body: bytes) -> Out:
+        self.observe(direction, body)
+        try:
+            if body[:1] == HELLO and direction == "a2b":
+                return self.on_hello(body)
+            if body[:1] == HELLO_REPLY and direction == "b2a":
+                return self.on_hello_reply(body)
+        except HandshakeError as error:
+            self.console.act(direction, f"could not handle that frame ({error})")
+            return []
+        return [(direction, body)]
+
+    def on_hello(self, body: bytes) -> Out:
+        """Alice's HELLO: give Bob Eve's share E2 instead of A (and maybe her key)."""
+        self.hello = parse_auth_hello(body)
+        self.e1 = dh_keypair()[1]  # the share Alice will be shown instead of B
+        self.e2 = dh_keypair()[1]  # the share Bob will be shown instead of A
+        pk = self.pk or self.hello.pk
+        what = "and alice's public key for MINE" if self.pk else "kept alice's key"
+        self.console.act(
+            "a2b", f"SWAPPED alice's share for my E2={short_hex(self.e2)}, {what}"
+        )
+        return [("a2b", HELLO + self.e2 + encode_key(pk))]
+
+    def on_hello_reply(self, body: bytes) -> Out:
+        """Bob's HELLO_REPLY: show Alice E1 instead of B."""
+        reply = parse_auth_reply(body)
+        if self.identity is None:
+            self.console.act(
+                "b2a",
+                f"SWAPPED bob's share for my E1={short_hex(self.e1)}, forwarded "
+                "bob's real public key and signature",
+            )
+            return [("b2a", HELLO_REPLY + self.e1 + encode_key(reply.pk) + reply.sig)]
+        fp_eve = fingerprint(self.pk)
+        # To Bob, as Alice: a FINISH over the handshake Bob saw, signed by Eve.
+        bob_view = transcript(
+            INITIATOR_LABEL, self.e2, reply.share, fp_eve, fingerprint(reply.pk)
+        )
+        finish = FINISH + sign(self.identity, bob_view)
+        # To Alice, as Bob: a HELLO_REPLY over the handshake Alice saw.
+        alice_view = transcript(
+            RESPONDER_LABEL,
+            self.hello.share,
+            self.e1,
+            fingerprint(self.hello.pk),
+            fp_eve,
+        )
+        to_alice = HELLO_REPLY + self.e1 + encode_key(self.pk)
+        to_alice += sign(self.identity, alice_view)
+        self.console.act(
+            "a2b",
+            f"SENT bob a FINISH signed with MY key ({format_fingerprint(fp_eve)})",
+        )
+        self.console.act(
+            "b2a",
+            f"SENT alice E1={short_hex(self.e1)} with MY public key and MY signature",
+        )
+        return [("a2b", finish), ("b2a", to_alice)]
+
+
 def make_attack(
     stage: str,
     mode: str,
@@ -306,13 +423,23 @@ def make_attack(
     known: str | None = None,
     want: str | None = None,
     drop: int | None = None,
+    identity: RSAPrivateKey | None = None,
 ) -> Attack:
-    """Return Eve's attack for ``stage`` and ``mode``, or raise ValueError."""
+    """Return Eve's attack for ``stage`` and ``mode``, or raise ValueError.
+
+    ``identity`` is Eve's own signing key, used only by the stage 3 mitm.
+    """
     if mode not in AVAILABLE.get(stage, ()):
         available = ", ".join(AVAILABLE.get(stage, ())) or "none yet"
         raise ValueError(
             f"--mode {mode} is not available at stage {stage} (available: {available})"
         )
+    if identity is not None and (stage, mode) != ("3", "mitm"):
+        raise ValueError("--identity is only used by --mode mitm at stage 3")
+    if mode == "mitm" and stage == "3":
+        if replace:
+            raise ValueError("--replace needs plaintext; stage 3 mitm never gets any")
+        return SignedManInTheMiddle(console, identity)
     if mode == "passive":
         return Passive(console, stage)
     if mode == "mitm":

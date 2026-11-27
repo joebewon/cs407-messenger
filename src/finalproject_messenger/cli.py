@@ -6,9 +6,22 @@ import socket
 import sys
 from pathlib import Path
 
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
+
 from finalproject_messenger import attacks, eve
 from finalproject_messenger.channel import PSK_STAGES, STAGES, Channel, make_channel
-from finalproject_messenger.crypto import Keys, generate_psk, load_psk
+from finalproject_messenger.crypto import (
+    Keys,
+    fingerprint,
+    format_fingerprint,
+    generate_identity,
+    generate_psk,
+    identity_pem,
+    load_identity,
+    load_psk,
+    parse_fingerprint,
+    public_der,
+)
 from finalproject_messenger.peer import listen, run_session
 
 DEFAULT_BOB = ("127.0.0.1", 9000)
@@ -54,14 +67,35 @@ def read_psk(path: Path, stage: str) -> Keys:
     return load_psk(path)
 
 
-def channel_for(args: argparse.Namespace, role: str) -> Channel:
+def read_identity(path: Path | None, flag: str, example: str) -> RSAPrivateKey:
+    if path is None:
+        raise ValueError(
+            f"stage 3 needs {flag} PATH, your own signing key; create it with "
+            f"`messenger keygen identity --name {example}`"
+        )
+    if not path.exists():
+        raise ValueError(f"no identity key at {path}; create it with keygen identity")
+    return load_identity(path)
+
+
+def channel_for(args: argparse.Namespace, role: str, name: str) -> Channel:
     """Load the key material the stage needs and build the channel."""
-    psk = read_psk(args.psk, args.stage) if args.stage in PSK_STAGES else None
-    return make_channel(args.stage, role, psk=psk)
+    if args.stage in PSK_STAGES:
+        return make_channel(args.stage, role, psk=read_psk(args.psk, args.stage))
+    if args.stage != "3":
+        return make_channel(args.stage, role)
+    identity = read_identity(args.identity, "--identity", name)
+    if args.peer_fingerprint is None:
+        raise ValueError(
+            "stage 3 needs --peer-fingerprint HEX, the other party's fingerprint "
+            "as they read it out to you"
+        )
+    pinned = parse_fingerprint(args.peer_fingerprint)
+    return make_channel("3", role, identity=identity, peer_fingerprint=pinned)
 
 
 def run_bob(args: argparse.Namespace) -> None:
-    channel = channel_for(args, "responder")
+    channel = channel_for(args, "responder", "bob")
     with listen(args.listen) as listener:
         say(f"bob: stage {args.stage}, listening on {show(args.listen)}")
         conn, address = listener.accept()
@@ -71,7 +105,7 @@ def run_bob(args: argparse.Namespace) -> None:
 
 
 def run_alice(args: argparse.Namespace) -> None:
-    channel = channel_for(args, "initiator")
+    channel = channel_for(args, "initiator", "alice")
     with socket.create_connection(args.connect) as conn:
         say(f"alice: stage {args.stage}, connected to {show(args.connect)}")
         run_session(conn, channel, sys.stdin, say, peer_name="bob")
@@ -80,6 +114,10 @@ def run_alice(args: argparse.Namespace) -> None:
 def run_eve(args: argparse.Namespace) -> None:
     color = sys.stdout.isatty() and not args.no_color and not os.environ.get("NO_COLOR")
     console = eve.Console(say, color)
+    identity = None
+    if args.identity is not None:  # Eve's own key: never Alice's or Bob's
+        identity = read_identity(args.identity, "--identity", "eve")
+        console.info(f"my own fingerprint: {format_fingerprint(key_fp(identity))}")
     attack = attacks.make_attack(
         args.stage,
         args.mode,
@@ -88,6 +126,7 @@ def run_eve(args: argparse.Namespace) -> None:
         known=args.known,
         want=args.want,
         drop=args.drop,
+        identity=identity,
     )
     with eve.listen(args.listen) as listener:
         console.info(
@@ -100,6 +139,24 @@ def run_eve(args: argparse.Namespace) -> None:
 def run_keygen_psk(args: argparse.Namespace) -> None:
     write_new_file(args.out, generate_psk(), args.force)
     say(f"wrote a fresh pre-shared key (k_E || k_M, 64 bytes) to {args.out}")
+
+
+def key_fp(key: RSAPrivateKey) -> bytes:
+    return fingerprint(public_der(key))
+
+
+def run_keygen_identity(args: argparse.Namespace) -> None:
+    if not args.name.isidentifier():
+        raise ValueError(f"--name must be a plain name like alice, got {args.name!r}")
+    path = args.dir / f"{args.name}.pem"
+    key = generate_identity()
+    write_new_file(path, identity_pem(key), args.force)
+    say(f"wrote {args.name}'s RSA-3072 signing key to {path}")
+    say(f"fingerprint: {format_fingerprint(key_fp(key))}")
+
+
+def run_fingerprint(args: argparse.Namespace) -> None:
+    say(format_fingerprint(key_fp(read_identity(args.key, "a key file", "alice"))))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -124,6 +181,14 @@ def build_parser() -> argparse.ArgumentParser:
             type=Path,
             default=DEFAULT_PSK,
             help=f"pre-shared key file (stages {', '.join(PSK_STAGES)})",
+        )
+        sub.add_argument(
+            "--identity", type=Path, help="stage 3: your own signing key (PEM)"
+        )
+        sub.add_argument(
+            "--peer-fingerprint",
+            metavar="HEX",
+            help="stage 3: the other party's key fingerprint, given out of band",
         )
 
     bob = add_role("bob", "listen for Alice and chat")
@@ -154,6 +219,11 @@ def build_parser() -> argparse.ArgumentParser:
     eve_parser.add_argument(
         "--drop", type=int, metavar="N", help="drop mode: drop alice's N-th frame"
     )
+    eve_parser.add_argument(
+        "--identity",
+        type=Path,
+        help="stage 3 mitm: Eve's OWN signing key, to substitute for theirs",
+    )
     eve_parser.add_argument("--no-color", action="store_true")
     eve_parser.set_defaults(run=run_eve)
 
@@ -163,6 +233,15 @@ def build_parser() -> argparse.ArgumentParser:
     psk.add_argument("--out", type=Path, default=DEFAULT_PSK)
     psk.add_argument("--force", action="store_true", help="replace an existing file")
     psk.set_defaults(run=run_keygen_psk)
+    ident = kinds.add_parser("identity", help="long-term signing key for stage 3")
+    ident.add_argument("--name", required=True, help="alice, bob or eve")
+    ident.add_argument("--dir", type=Path, default=Path("keys"))
+    ident.add_argument("--force", action="store_true", help="replace an existing file")
+    ident.set_defaults(run=run_keygen_identity)
+
+    fp = roles.add_parser("fingerprint", help="print a signing key's fingerprint")
+    fp.add_argument("key", type=Path, help="a key file from keygen identity")
+    fp.set_defaults(run=run_fingerprint)
     return parser
 
 
