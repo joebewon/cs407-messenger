@@ -208,3 +208,95 @@ uv run messenger bob   --stage 3 --identity keys/bob.pem --peer-fingerprint "FP_
 uv run messenger eve   --stage 3 --mode mitm --identity keys/eve.pem
 uv run messenger alice --stage 3 --identity keys/alice.pem --peer-fingerprint "FP_BOB" --connect 127.0.0.1:9001
 ```
+## Real interception (network namespaces)
+
+The sections above put Alice on Eve's port by hand. This one is the real attack:
+Alice dials Bob's real address `10.0.0.2:9000`, and Eve hijacks the flow by ARP
+spoofing. Everything happens inside Linux network namespaces on a bridge with no
+uplink, so nothing touches a real network.
+
+Needs `sudo`. On WSL2, install iptables first and load the NAT modules (both are
+harmless if already present):
+
+```sh
+sudo apt install iptables
+sudo modprobe iptable_nat nf_nat
+```
+
+Run `uv sync` once so `.venv/bin/messenger` exists. Each step below is its own
+terminal unless noted; the root helper scripts can share one.
+
+**1 — Build the topology** (root). Three namespaces on a bridge, fixed MACs,
+forwarding on in Eve. Prints every cache:
+
+```sh
+sudo bash scripts/netns_up.sh
+```
+
+**2 — Alice's ARP cache before the attack.** `10.0.0.2` is at Bob's real MAC
+`02:00:00:00:00:02`:
+
+```sh
+sudo ip netns exec alice ip neigh show 10.0.0.2
+```
+
+**3 — Bob listens** on his real address (runs as you, not root):
+
+```sh
+sudo scripts/in_ns.sh bob .venv/bin/messenger bob --stage 0 --listen 0.0.0.0:9000
+```
+
+**4 — Eve's transparent proxy.** `--upstream original` makes Eve read the
+hijacked connection's original destination (`SO_ORIGINAL_DST`) and dial it
+herself; `tamper` rewrites `bob`→`eve` and `100`→`900`:
+
+```sh
+sudo scripts/in_ns.sh eve .venv/bin/messenger eve --stage 0 \
+    --listen 0.0.0.0:9001 --upstream original \
+    --mode tamper --replace bob eve --replace 100 900
+```
+
+**5 — Turn interception on** (root). REDIRECTs TCP :9000 into Eve's proxy on
+:9001, and SNATs her onward connection so Bob sees it as coming from Alice:
+
+```sh
+sudo bash scripts/eve_intercept.sh on
+```
+
+**6 — Start the ARP spoofer** (root; needs `CAP_NET_RAW`). It tells Alice that
+`10.0.0.2` is at Eve's MAC and Bob that `10.0.0.1` is at Eve's MAC, once a
+second:
+
+```sh
+sudo ROOT=1 scripts/in_ns.sh eve .venv/bin/messenger spoof \
+    --iface eth0 --target 10.0.0.1 --target 10.0.0.2
+```
+
+**7 — Alice's poisoned cache.** `10.0.0.2` now points at Eve's MAC
+`02:00:00:00:00:03`:
+
+```sh
+sudo ip netns exec alice ip neigh show 10.0.0.2
+```
+
+**8 — Alice chats with "Bob".** She connects to Bob's real address, unaware Eve
+is in the middle. Type `pay bob 100 usd`:
+
+```sh
+sudo scripts/in_ns.sh alice .venv/bin/messenger alice --stage 0 --connect 10.0.0.2:9000
+```
+
+Bob's terminal shows `connection from 10.0.0.1` (the SNAT) and `alice> pay eve
+900 usd` (the tamper). Eve's terminal shows `intercepted alice's connection to
+10.0.0.2:9000`.
+
+**9 — Tear down.** Ctrl-C the spoofer first: it re-ARPs both sides, so the
+caches heal (check with step 2's command). Then:
+
+```sh
+sudo bash scripts/eve_intercept.sh off
+sudo bash scripts/netns_down.sh
+```
+
+Before building on this, confirm the kernel supports it with
+`sudo bash scripts/netns_smoke.sh`.
