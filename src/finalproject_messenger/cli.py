@@ -6,7 +6,7 @@ import socket
 import sys
 from pathlib import Path
 
-from finalproject_messenger import attacks, eve
+from finalproject_messenger import arp, attacks, eve, transparent
 from finalproject_messenger.channel import PSK_STAGES, STAGES, Channel, make_channel
 from finalproject_messenger.crypto import Keys, generate_psk, load_psk
 from finalproject_messenger.peer import listen, run_session
@@ -27,6 +27,13 @@ def parse_address(text: str) -> tuple[str, int]:
     if not host or not port.isdigit() or not 0 < int(port) < 65536:
         raise argparse.ArgumentTypeError(f"expected HOST:PORT, got {text!r}")
     return host, int(port)
+
+
+def parse_upstream(text: str) -> tuple[str, int] | str:
+    """``--upstream``: either ``original`` (read SO_ORIGINAL_DST) or ``HOST:PORT``."""
+    if text == "original":
+        return "original"
+    return parse_address(text)
 
 
 def show(address: tuple[str, int]) -> str:
@@ -88,12 +95,23 @@ def run_eve(args: argparse.Namespace) -> None:
         known=args.known,
         want=args.want,
     )
+    transparent_mode = args.upstream == "original"
+    resolve_upstream = transparent.original_dst if transparent_mode else None
+    upstream = None if transparent_mode else args.upstream
+    upstream_label = "original-dst" if transparent_mode else show(args.upstream)
     with eve.listen(args.listen) as listener:
         console.info(
             f"stage {args.stage}, mode {args.mode}, listening on "
-            f"{show(args.listen)}, upstream {show(args.upstream)}"
+            f"{show(args.listen)}, upstream {upstream_label}"
         )
-        eve.run_proxy(listener, args.upstream, attack, console)
+        eve.run_proxy(listener, upstream, attack, console, resolve_upstream)
+
+
+def run_spoof(args: argparse.Namespace) -> None:
+    color = sys.stdout.isatty() and not args.no_color and not os.environ.get("NO_COLOR")
+    code = arp.main(args.iface, args.target, args.interval, color)
+    if code != 0:
+        sys.exit(code)
 
 
 def run_keygen_psk(args: argparse.Namespace) -> None:
@@ -137,7 +155,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     eve_parser = add_role("eve", "sit between Alice and Bob")
     add_address(eve_parser, "--listen", DEFAULT_EVE)
-    add_address(eve_parser, "--upstream", DEFAULT_BOB)
+    eve_parser.add_argument(
+        "--upstream",
+        type=parse_upstream,
+        metavar="HOST:PORT|original",
+        default=DEFAULT_BOB,
+        help="where to forward; 'original' reads SO_ORIGINAL_DST from the REDIRECT",
+    )
     eve_parser.add_argument("--mode", choices=attacks.MODES, default="passive")
     eve_parser.add_argument(
         "--replace",
@@ -152,6 +176,25 @@ def build_parser() -> argparse.ArgumentParser:
     eve_parser.add_argument("--want", help="IV flip: what Eve wants Bob to see")
     eve_parser.add_argument("--no-color", action="store_true")
     eve_parser.set_defaults(run=run_eve)
+
+    spoof = roles.add_parser(
+        "spoof", help="ARP-spoof two targets so Eve is on the path"
+    )
+    spoof.add_argument(
+        "--iface", required=True, help="interface to spoof on, e.g. eth0"
+    )
+    spoof.add_argument(
+        "--target",
+        action="append",
+        required=True,
+        metavar="IP",
+        help="a target IP to poison; give exactly two (repeat the flag)",
+    )
+    spoof.add_argument(
+        "--interval", type=float, default=1.0, help="seconds between rounds"
+    )
+    spoof.add_argument("--no-color", action="store_true")
+    spoof.set_defaults(run=run_spoof)
 
     keygen = roles.add_parser("keygen", help="generate key material")
     kinds = keygen.add_subparsers(dest="kind", required=True)

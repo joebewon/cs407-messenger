@@ -76,17 +76,33 @@ def listen(address: tuple[str, int]) -> socket.socket:
 
 def run_proxy(
     listener: socket.socket,
-    upstream: tuple[str, int],
+    upstream: tuple[str, int] | None,
     attack: FrameHandler,
     console: Console,
+    resolve_upstream: Callable[[socket.socket], tuple[str, int]] | None = None,
 ) -> None:
     """Accept one client, connect to ``upstream`` and relay through ``attack``.
 
-    Returns once both directions have closed.
+    If ``resolve_upstream`` is given, the upstream address is read from the
+    accepted client socket instead (the transparent-proxy case: Alice's
+    connection was REDIRECTed here and her intended destination is recovered
+    with ``SO_ORIGINAL_DST``). Returns once both directions have closed.
     """
     client, client_address = listener.accept()
     with client:
         console.info(f"alice connected from {client_address[0]}:{client_address[1]}")
+        if resolve_upstream is not None:
+            try:
+                upstream = resolve_upstream(client)
+            except OSError as error:
+                console.info(f"cannot read alice's original destination: {error}")
+                return
+            console.info(
+                f"intercepted alice's connection to {upstream[0]}:{upstream[1]}"
+            )
+        if upstream is None:
+            console.info("no upstream to connect to")
+            return
         try:
             server = socket.create_connection(upstream)
         except OSError as error:
