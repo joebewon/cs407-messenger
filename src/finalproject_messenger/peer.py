@@ -10,6 +10,7 @@ from collections.abc import Callable, Iterable
 
 from finalproject_messenger.channel import Channel, Reject
 from finalproject_messenger.framing import FramingError, recv_frame, send_frame
+from finalproject_messenger.handshake import HandshakeError
 
 Output = Callable[[str], None]
 
@@ -40,8 +41,15 @@ def run_session(
 
     Receiving is the thread that decides when the session ends, so a peer that
     hangs up ends the session even while the sender waits for more input.
+
+    If the handshake fails, nothing is sent or shown: the session ends at once
+    and the caller closes the connection.
     """
-    channel.handshake(sock)
+    try:
+        channel.handshake(sock)
+    except (HandshakeError, OSError) as error:
+        output(f"[handshake failed: {error}; closing the connection]")
+        return
     sender = threading.Thread(
         target=_send_lines, args=(sock, channel, lines, output), daemon=True
     )

@@ -5,21 +5,50 @@ each with its direction. Attacks use only the public protocol code; they never
 see Alice's or Bob's keys.
 """
 
+import threading
 from abc import ABC, abstractmethod
+from typing import NamedTuple
 
-from finalproject_messenger.channel import Reject, parse_1a, parse_1b, parse_1c
-from finalproject_messenger.crypto import BLOCK_SIZE
+from finalproject_messenger.channel import (
+    DHChannel,
+    Reject,
+    parse_1a,
+    parse_1b,
+    parse_1c,
+    parse_data,
+)
+from finalproject_messenger.crypto import BLOCK_SIZE, Keys, dh_keypair
 from finalproject_messenger.eve import Console, Direction, other
+from finalproject_messenger.handshake import (
+    DATA,
+    HELLO,
+    HELLO_REPLY,
+    KEYS_INFO_V2,
+    HandshakeError,
+    parse_hello,
+    session_keys,
+)
 
-MODES = ("passive", "tamper", "replay", "reflect", "drop")
+MODES = ("passive", "tamper", "replay", "reflect", "drop", "mitm")
 FRAME_ATTACKS = ("passive", "tamper", "replay", "reflect", "drop")  # stages 1a-1c
 AVAILABLE = {
     "0": ("passive", "tamper"),
     "1a": FRAME_ATTACKS,
     "1b": FRAME_ATTACKS,
     "1c": FRAME_ATTACKS,
+    "2": ("passive", "mitm"),
 }
-PARSERS = {"1a": parse_1a, "1b": parse_1b, "1c": parse_1c}  # data frame layouts
+WAIT = 30.0  # seconds Eve waits for her handshake with Bob before giving up
+
+
+def parse_stage2(body: bytes) -> NamedTuple:
+    """Split any stage 2 frame by its type byte."""
+    if body[:1] == DATA:
+        return parse_data(body)
+    return parse_hello(body, body[:1] if body[:1] == HELLO_REPLY else HELLO)
+
+
+PARSERS = {"1a": parse_1a, "1b": parse_1b, "1c": parse_1c, "2": parse_stage2}
 IV_OFFSET = {"1a": 0, "1b": 0, "1c": 1 + 8}  # where the IV starts: after dir, seq
 
 Out = list[tuple[Direction, bytes]]  # frames to send on, with their directions
@@ -49,7 +78,7 @@ def describe(stage: str, body: bytes) -> str:
         if stage == "0":
             return show_text(body)
         return show_fields(PARSERS[stage](body)._asdict())
-    except Reject:
+    except Reject, HandshakeError:
         return f"<malformed> {short_hex(body, 32)}"
 
 
@@ -82,6 +111,13 @@ class Passive(Attack):
         return [(direction, body)]
 
 
+def substitute(text: bytes, replacements: list[tuple[bytes, bytes]]) -> bytes:
+    """Apply each (old, new) replacement to ``text``, in the order given."""
+    for old, new in replacements:
+        text = text.replace(old, new)
+    return text
+
+
 class ReplaceText(Attack):
     """Stage 0 tamper: substitute text in every frame, in both directions.
 
@@ -94,9 +130,7 @@ class ReplaceText(Attack):
 
     def on_frame(self, direction: Direction, body: bytes) -> Out:
         self.observe(direction, body)
-        rewritten = body
-        for old, new in self.replacements:
-            rewritten = rewritten.replace(old, new)
+        rewritten = substitute(body, self.replacements)
         if rewritten != body:
             self.console.act(
                 direction, f"REWROTE {show_text(body)} -> {show_text(rewritten)}"
@@ -187,6 +221,78 @@ class Drop(Attack):
         return []
 
 
+def show_keys(keys: Keys) -> str:
+    return f"k_E={short_hex(keys.enc)} k_M={short_hex(keys.mac)}"
+
+
+class ManInTheMiddle(Attack):
+    """Stage 2: a separate handshake with each side, then re-encrypt everything.
+
+    To Alice, Eve plays Bob (a responder channel); to Bob, she plays Alice (an
+    initiator channel). Each DATA frame is opened with one channel, which runs
+    every 1c check, and sealed again with the other, which supplies the right
+    dir and seq. Both ends therefore accept everything.
+    """
+
+    def __init__(self, console: Console, replace: list[tuple[str, str]]) -> None:
+        super().__init__(console, "2")
+        self.replacements = [(old.encode(), new.encode()) for old, new in replace]
+        self.alice = DHChannel("responder")  # Eve <-> Alice
+        self.bob = DHChannel("initiator")  # Eve <-> Bob
+        self.bob_ready = threading.Event()  # set once the keys with Bob exist
+
+    def on_frame(self, direction: Direction, body: bytes) -> Out:
+        self.observe(direction, body)
+        try:
+            if body[:1] == HELLO and direction == "a2b":
+                return self.on_hello(body)
+            if body[:1] == HELLO_REPLY and direction == "b2a":
+                return self.on_hello_reply(body)
+            if body[:1] == DATA:
+                return self.relay(direction, body)
+        except (Reject, HandshakeError) as error:
+            self.console.act(direction, f"could not handle that frame ({error})")
+            return []
+        return [(direction, body)]
+
+    def on_hello(self, body: bytes) -> Out:
+        """Alice's HELLO: answer it with Eve's share, and greet Bob with another."""
+        a = parse_hello(body).share
+        to_alice_secret, e1 = dh_keypair()
+        self.alice.keys = session_keys(to_alice_secret, a, a, e1, KEYS_INFO_V2)
+        self.to_bob_secret, self.e2 = dh_keypair()
+        self.console.act(
+            "b2a", f"ANSWERED alice's HELLO with my share E1={short_hex(e1)}"
+        )
+        self.console.act("a2b", f"SENT bob my own HELLO with E2={short_hex(self.e2)}")
+        self.console.act("b2a", f"keys shared with alice: {show_keys(self.alice.keys)}")
+        return [("b2a", HELLO_REPLY + e1), ("a2b", HELLO + self.e2)]
+
+    def on_hello_reply(self, body: bytes) -> Out:
+        """Bob's HELLO_REPLY: finish the handshake with Bob; Alice never sees it."""
+        b = parse_hello(body, HELLO_REPLY).share
+        self.bob.keys = session_keys(self.to_bob_secret, b, self.e2, b, KEYS_INFO_V2)
+        self.bob_ready.set()
+        self.console.act("a2b", f"keys shared with bob:   {show_keys(self.bob.keys)}")
+        return []
+
+    def relay(self, direction: Direction, body: bytes) -> Out:
+        """Verify and decrypt with one side's keys, rewrite, re-encrypt for the other."""
+        if not self.bob_ready.wait(WAIT):
+            raise HandshakeError("no handshake with bob")
+        sides = {"a2b": (self.alice, self.bob), "b2a": (self.bob, self.alice)}
+        source, target = sides[direction]
+        plaintext = source.open(body)
+        self.console.act(direction, f"READ plaintext {show_text(plaintext)}")
+        rewritten = substitute(plaintext, self.replacements)
+        if rewritten != plaintext:
+            self.console.act(
+                direction,
+                f"REWROTE {show_text(plaintext)} -> {show_text(rewritten)}",
+            )
+        return [(direction, target.seal(rewritten))]
+
+
 def make_attack(
     stage: str,
     mode: str,
@@ -205,6 +311,8 @@ def make_attack(
         )
     if mode == "passive":
         return Passive(console, stage)
+    if mode == "mitm":
+        return ManInTheMiddle(console, replace or [])
     if mode == "replay":
         return Replay(console, stage)
     if mode == "reflect":

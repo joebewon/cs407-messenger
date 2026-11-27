@@ -142,3 +142,26 @@ uv run messenger bob   --stage 1c
 uv run messenger eve   --stage 1c --mode drop --drop 2
 uv run messenger alice --stage 1c --connect 127.0.0.1:9001
 ```
+
+## Stage 2 (X25519 key exchange)
+
+No key files. Alice types `pay bob 100 usd`, Bob types `hello alice`.
+
+Beat 1, passive: Eve prints both shares (`type[1]=01 share[32]=...`,
+`type[1]=02 share[32]=...`) and then only opaque DATA frames.
+
+```sh
+uv run messenger bob   --stage 2
+uv run messenger eve   --stage 2 --mode passive
+uv run messenger alice --stage 2 --connect 127.0.0.1:9001
+```
+
+Beat 2, man in the middle: Eve runs one handshake with each side, prints
+`READ plaintext 'pay bob 100 usd'`, and Bob shows `pay eve 900 usd` with no
+warning on either side.
+
+```sh
+uv run messenger bob   --stage 2
+uv run messenger eve   --stage 2 --mode mitm --replace bob eve --replace 100 900
+uv run messenger alice --stage 2 --connect 127.0.0.1:9001
+```

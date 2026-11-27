@@ -167,3 +167,34 @@ def test_stage1c_passive_eve_sees_dir_and_seq(psk):
     assert bob.messages == [PAY]
     assert any("dir[1]=00" in line and "seq[8]=" in line for line in log)
     assert not any(PAY in line for line in log)
+
+
+# ---------------------------------------------------------------- stage 2
+
+
+def test_stage2_direct():
+    alice, bob = parties("2")
+    run_chat(alice, bob)
+    assert bob.messages == [PAY]
+    assert alice.messages == ["hello alice"]
+
+
+def test_stage2_passive_eve_sees_shares_but_not_text():
+    alice, bob = parties("2")
+    log = run_chat(alice, bob, eve("2", "passive"))
+    assert bob.messages == [PAY]
+    assert any("type[1]=01  share[32]=" in line for line in log)
+    assert any("type[1]=02  share[32]=" in line for line in log)
+    assert any("type[1]=10  dir[1]=00" in line for line in log)
+    assert not any(PAY in line for line in log)
+
+
+def test_stage2_mitm_reads_and_rewrites_everything():
+    alice, bob = parties("2")
+    log = run_chat(alice, bob, eve("2", "mitm", replace=[("bob", "eve")]))
+    assert bob.messages == ["pay eve 100 usd"]  # the substitution arrived
+    assert alice.messages == ["hello alice"]
+    assert bob.rejections == alice.rejections == []
+    assert any(f"READ plaintext {PAY!r}" in line for line in log)
+    assert any("READ plaintext 'hello alice'" in line for line in log)
+    assert any("REWROTE" in line for line in log)

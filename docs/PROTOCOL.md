@@ -195,7 +195,9 @@ all-zero shared value, abort.
 
 Exactly the stage 1c channel, with `tag = HMAC(k_M, type || dir || seq || iv || ct)`.
 A DATA frame before the handshake completes is a protocol error; close the
-connection.
+connection. So is any frame during the handshake that is not the message
+expected next, or not exactly its stated length. After the handshake, a frame
+whose type byte is not DATA is rejected like any other bad frame.
 
 **Eve, passive:** sees `A` and `B` and cannot compute `Z`.
 

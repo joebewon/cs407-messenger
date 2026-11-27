@@ -16,8 +16,19 @@ from finalproject_messenger.crypto import (
     Keys,
     cbc_decrypt,
     cbc_encrypt,
+    dh_keypair,
     mac,
     mac_ok,
+)
+from finalproject_messenger.framing import send_frame
+from finalproject_messenger.handshake import (
+    DATA,
+    HELLO,
+    HELLO_REPLY,
+    KEYS_INFO_V2,
+    parse_hello,
+    recv_handshake,
+    session_keys,
 )
 
 STAGES = ("0", "1a", "1b", "1c", "2", "3")
@@ -42,7 +53,8 @@ class Channel(ABC):
     def handshake(self, sock: socket.socket) -> None:
         """Run once before any chat traffic, e.g. a key exchange.
 
-        The default does nothing: stages without a handshake need no override.
+        Raises HandshakeError if it fails. The default does nothing: stages
+        without a handshake need no override.
         """
 
     @abstractmethod
@@ -220,6 +232,55 @@ class SessionChannel(EncryptThenMacChannel):
         return plaintext
 
 
+# ---------------------------------------------------------------- stage 2
+
+
+class Frame2(NamedTuple):
+    type: bytes
+    dir: bytes
+    seq: bytes
+    iv: bytes
+    ct: bytes
+    tag: bytes
+
+
+def parse_data(body: bytes) -> Frame2:
+    """Split ``type(0x10) || dir(1) || seq(8) || iv(16) || ct || tag(32)``."""
+    if body[:1] != DATA:
+        raise Reject(f"not a DATA frame (type 0x{body[:1].hex()})")
+    return Frame2(body[:1], *parse_1c(body[1:]))
+
+
+class DHChannel(SessionChannel):
+    """Stage 2: an X25519 handshake, then the 1c channel with a DATA type byte.
+
+    Keys: Z = X25519(own secret, peer share); k_E || k_M = HKDF(Z, A || B, INFO).
+    The tag is over type || dir || seq || iv || ct.
+    """
+
+    TYPE = DATA
+    INFO = KEYS_INFO_V2
+
+    def __init__(self, role: str) -> None:
+        super().__init__(None, role)  # no keys until the handshake
+        self.role = role
+
+    def parse(self, body: bytes) -> Frame2:
+        return parse_data(body)
+
+    def handshake(self, sock: socket.socket) -> None:
+        secret, share = dh_keypair()
+        if self.role == "initiator":
+            send_frame(sock, HELLO + share)
+            peer = parse_hello(recv_handshake(sock), HELLO_REPLY).share
+            a, b = share, peer
+        else:
+            peer = parse_hello(recv_handshake(sock), HELLO).share
+            send_frame(sock, HELLO_REPLY + share)
+            a, b = peer, share
+        self.keys = session_keys(secret, peer, a, b, self.INFO)
+
+
 def make_channel(stage: str, role: str, *, psk: Keys | None = None) -> Channel:
     """Return the channel for ``stage`` ("0", "1a", ...) and ``role``.
 
@@ -239,4 +300,6 @@ def make_channel(stage: str, role: str, *, psk: Keys | None = None) -> Channel:
         return EncryptThenMacChannel(psk)
     if stage == "1c":
         return SessionChannel(psk, role)
+    if stage == "2":
+        return DHChannel(role)
     raise NotImplementedError(f"stage {stage} is not implemented yet")
