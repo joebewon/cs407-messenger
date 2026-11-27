@@ -7,16 +7,19 @@ see Alice's or Bob's keys.
 
 from abc import ABC, abstractmethod
 
-from finalproject_messenger.channel import Reject, parse_1a
+from finalproject_messenger.channel import Reject, parse_1a, parse_1b
 from finalproject_messenger.crypto import BLOCK_SIZE
-from finalproject_messenger.eve import Console, Direction
+from finalproject_messenger.eve import Console, Direction, other
 
-MODES = ("passive", "tamper")
+MODES = ("passive", "tamper", "replay", "reflect")
+FRAME_ATTACKS = ("passive", "tamper", "replay", "reflect")  # stages 1a to 1c
 AVAILABLE = {
     "0": ("passive", "tamper"),
-    "1a": ("passive", "tamper"),
+    "1a": FRAME_ATTACKS,
+    "1b": FRAME_ATTACKS,
 }
-IV_OFFSET = {"1a": 0}  # where the IV starts in a data frame body
+PARSERS = {"1a": parse_1a, "1b": parse_1b}  # how each stage's data frame splits
+IV_OFFSET = {"1a": 0, "1b": 0}  # where the IV starts in a data frame body
 
 Out = list[tuple[Direction, bytes]]  # frames to send on, with their directions
 
@@ -44,7 +47,7 @@ def describe(stage: str, body: bytes) -> str:
     try:
         if stage == "0":
             return show_text(body)
-        return show_fields(parse_1a(body)._asdict())
+        return show_fields(PARSERS[stage](body)._asdict())
     except Reject:
         return f"<malformed> {short_hex(body, 32)}"
 
@@ -142,6 +145,28 @@ class FlipIV(Attack):
         return [(direction, flip_iv(body, IV_OFFSET[self.stage], self.delta))]
 
 
+class Replay(Attack):
+    """Forward each alice -> bob frame, then send a recorded copy of it again."""
+
+    def on_frame(self, direction: Direction, body: bytes) -> Out:
+        self.observe(direction, body)
+        if direction != "a2b":
+            return [(direction, body)]
+        self.console.act(direction, "REPLAYED that frame: sent it to bob twice")
+        return [(direction, body), (direction, body)]
+
+
+class Reflect(Attack):
+    """Forward each alice -> bob frame, and also send a copy back to Alice."""
+
+    def on_frame(self, direction: Direction, body: bytes) -> Out:
+        self.observe(direction, body)
+        if direction != "a2b":
+            return [(direction, body)]
+        self.console.act(direction, "REFLECTED that frame back to alice as well")
+        return [(direction, body), (other(direction), body)]
+
+
 def make_attack(
     stage: str,
     mode: str,
@@ -159,6 +184,10 @@ def make_attack(
         )
     if mode == "passive":
         return Passive(console, stage)
+    if mode == "replay":
+        return Replay(console, stage)
+    if mode == "reflect":
+        return Reflect(console, stage)
     if stage == "0":
         if not replace:
             raise ValueError("--mode tamper at stage 0 needs at least one --replace")

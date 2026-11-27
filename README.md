@@ -74,3 +74,31 @@ uv run messenger bob   --stage 1a
 uv run messenger eve   --stage 1a --mode tamper --known "pay bob 100 usd" --want "pay eve 900 usd"
 uv run messenger alice --stage 1a --connect 127.0.0.1:9001
 ```
+
+## Stage 1b (encrypt-then-MAC)
+
+Same `keys/psk.bin`. Alice types `pay bob 100 usd` in each beat.
+
+Beat 1, tamper is now rejected: Bob prints `rejected a frame from alice: bad tag`.
+
+```sh
+uv run messenger bob   --stage 1b
+uv run messenger eve   --stage 1b --mode tamper --known "pay bob 100 usd" --want "pay eve 900 usd"
+uv run messenger alice --stage 1b --connect 127.0.0.1:9001
+```
+
+Beat 2, replay succeeds: Bob shows the message twice.
+
+```sh
+uv run messenger bob   --stage 1b
+uv run messenger eve   --stage 1b --mode replay
+uv run messenger alice --stage 1b --connect 127.0.0.1:9001
+```
+
+Beat 3, reflect succeeds: Alice sees `bob> pay bob 100 usd`, her own message.
+
+```sh
+uv run messenger bob   --stage 1b
+uv run messenger eve   --stage 1b --mode reflect
+uv run messenger alice --stage 1b --connect 127.0.0.1:9001
+```

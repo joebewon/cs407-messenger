@@ -10,11 +10,19 @@ import socket
 from abc import ABC, abstractmethod
 from typing import NamedTuple
 
-from finalproject_messenger.crypto import BLOCK_SIZE, Keys, cbc_decrypt, cbc_encrypt
+from finalproject_messenger.crypto import (
+    BLOCK_SIZE,
+    TAG_SIZE,
+    Keys,
+    cbc_decrypt,
+    cbc_encrypt,
+    mac,
+    mac_ok,
+)
 
 STAGES = ("0", "1a", "1b", "1c", "2", "3")
 ROLES = ("initiator", "responder")  # Alice is the initiator, Bob the responder
-PSK_STAGES = ("1a",)  # stages that run on a pre-shared key
+PSK_STAGES = ("1a", "1b")  # stages that run on a pre-shared key
 
 
 class Reject(Exception):
@@ -110,6 +118,38 @@ class EncryptOnlyChannel(Channel):
         return check_text(plaintext)
 
 
+# ---------------------------------------------------------------- stage 1b
+
+
+class Frame1b(NamedTuple):
+    iv: bytes
+    ct: bytes
+    tag: bytes
+
+
+def parse_1b(body: bytes) -> Frame1b:
+    """Split ``iv(16) || ct || tag(32)``."""
+    iv, ct = parse_1a(body[:-TAG_SIZE])
+    return Frame1b(iv, ct, body[-TAG_SIZE:])
+
+
+class EncryptThenMacChannel(EncryptOnlyChannel):
+    """Stage 1b: body = iv || ct || tag, with tag = HMAC(k_M, iv || ct).
+
+    The tag covers the IV too, and is checked before anything is decrypted.
+    """
+
+    def seal(self, plaintext: bytes) -> bytes:
+        iv_ct = super().seal(plaintext)
+        return iv_ct + mac(self.keys.mac, iv_ct)
+
+    def open(self, body: bytes) -> bytes:
+        iv, ct, tag = parse_1b(body)
+        if not mac_ok(self.keys.mac, iv + ct, tag):
+            raise Reject("bad tag")
+        return self.decrypt(iv, ct)
+
+
 def make_channel(stage: str, role: str, *, psk: Keys | None = None) -> Channel:
     """Return the channel for ``stage`` ("0", "1a", ...) and ``role``.
 
@@ -125,4 +165,6 @@ def make_channel(stage: str, role: str, *, psk: Keys | None = None) -> Channel:
         raise ValueError(f"stage {stage} needs a pre-shared key")
     if stage == "1a":
         return EncryptOnlyChannel(psk)
+    if stage == "1b":
+        return EncryptThenMacChannel(psk)
     raise NotImplementedError(f"stage {stage} is not implemented yet")

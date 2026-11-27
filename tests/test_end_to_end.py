@@ -95,3 +95,29 @@ def test_stage1a_iv_flip_succeeds(psk):
     assert bob.messages == [WANT]
     assert bob.rejections == []
     assert alice.messages == ["hello alice"]
+
+
+# ---------------------------------------------------------------- stage 1b
+
+
+def test_stage1b_iv_flip_is_rejected(psk):
+    alice, bob = parties("1b", psk)
+    run_chat(alice, bob, eve("1b", "tamper", known=PAY, want=WANT))
+    assert bob.messages == []
+    assert len(bob.rejections) == 1 and "bad tag" in bob.rejections[0]
+    assert alice.messages == ["hello alice"]
+
+
+def test_stage1b_replay_succeeds(psk):
+    alice, bob = parties("1b", psk, bob=2)
+    run_chat(alice, bob, eve("1b", "replay"))
+    assert bob.messages == [PAY, PAY]
+    assert bob.rejections == []
+
+
+def test_stage1b_reflect_succeeds(psk):
+    alice, bob = parties("1b", psk, alice=2)
+    run_chat(alice, bob, eve("1b", "reflect"))
+    assert sorted(alice.messages) == sorted([PAY, "hello alice"])  # her own words
+    assert alice.rejections == []
+    assert bob.messages == [PAY]

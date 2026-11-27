@@ -8,10 +8,25 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from finalproject_messenger.attacks import flip_iv, iv_delta
 from finalproject_messenger.channel import (
     EncryptOnlyChannel,
+    EncryptThenMacChannel,
     PlaintextChannel,
     Reject,
     make_channel,
 )
+
+
+def flips(body: bytes):
+    """Every copy of ``body`` with one bit flipped in one byte, position by position."""
+    for i in range(len(body)):
+        yield i, body[:i] + bytes([body[i] ^ 0x01]) + body[i + 1 :]
+
+
+def assert_every_flip_rejected(receiver, body: bytes) -> None:
+    for i, tampered in flips(body):
+        with pytest.raises(Reject):
+            receiver.open(tampered)
+            pytest.fail(f"flip at byte {i} was accepted")
+
 
 MESSAGES = [b"", b"hi", b"exactly 16 bytes", "pay bob 100 usd ✓".encode()]
 
@@ -78,3 +93,39 @@ def test_1a_iv_flip_gives_exactly_the_wanted_first_block(psk):
     tampered = flip_iv(body, 0, iv_delta(known, want))
     assert tampered[16:] == body[16:]  # the ciphertext is untouched
     assert channel.open(tampered) == want.encode()
+
+
+# ---------------------------------------------------------------- stage 1b
+
+
+def test_1b_round_trip_both_directions(psk):
+    alice = make_channel("1b", "initiator", psk=psk)
+    bob = make_channel("1b", "responder", psk=psk)
+    for message in MESSAGES:
+        assert bob.open(alice.seal(message)) == message
+        assert alice.open(bob.seal(message)) == message
+
+
+def test_1b_any_flipped_byte_is_rejected(psk):
+    """Covers iv, ct and tag: the tag is over iv || ct."""
+    channel = EncryptThenMacChannel(psk)
+    body = channel.seal(b"pay bob 100 usd")
+    assert_every_flip_rejected(channel, body)
+    assert channel.open(body) == b"pay bob 100 usd"
+
+
+def test_1b_tag_failure_is_reported_as_bad_tag(psk):
+    channel = EncryptThenMacChannel(psk)
+    body = channel.seal(b"pay bob 100 usd")
+    tampered = flip_iv(body, 0, iv_delta("pay bob 100 usd", "pay eve 900 usd"))
+    with pytest.raises(Reject, match="bad tag"):
+        channel.open(tampered)
+
+
+def test_1b_accepts_replay_and_reflection(psk):
+    """The weakness stage 1c fixes: 1b keeps no state and one key serves both ways."""
+    alice = make_channel("1b", "initiator", psk=psk)
+    bob = make_channel("1b", "responder", psk=psk)
+    body = alice.seal(b"hi")
+    assert bob.open(body) == bob.open(body) == b"hi"
+    assert alice.open(body) == b"hi"
