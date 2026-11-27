@@ -121,3 +121,49 @@ def test_stage1b_reflect_succeeds(psk):
     assert sorted(alice.messages) == sorted([PAY, "hello alice"])  # her own words
     assert alice.rejections == []
     assert bob.messages == [PAY]
+
+
+# ---------------------------------------------------------------- stage 1c
+
+
+def test_stage1c_iv_flip_is_rejected(psk):
+    alice, bob = parties("1c", psk)
+    run_chat(alice, bob, eve("1c", "tamper", known=PAY, want=WANT))
+    assert bob.messages == []
+    assert len(bob.rejections) == 1 and "bad tag" in bob.rejections[0]
+    assert alice.messages == ["hello alice"]
+
+
+def test_stage1c_replay_is_rejected(psk):
+    alice, bob = parties("1c", psk, alice_lines=(PAY, "second"), bob=4)
+    log = run_chat(alice, bob, eve("1c", "replay"))
+    assert bob.messages == [PAY, "second"]
+    assert len(bob.rejections) == 2
+    assert all("unexpected sequence number" in r for r in bob.rejections)
+    assert any("REPLAYED" in line for line in log)
+
+
+def test_stage1c_reflect_is_rejected(psk):
+    alice, bob = parties("1c", psk, alice=2)
+    run_chat(alice, bob, eve("1c", "reflect"))
+    assert alice.messages == ["hello alice"]
+    assert len(alice.rejections) == 1 and "wrong direction" in alice.rejections[0]
+    assert bob.messages == [PAY]
+
+
+def test_stage1c_drop_leaves_a_detected_gap(psk):
+    lines = ("one", "two", "three", "four")
+    alice, bob = parties("1c", psk, alice_lines=lines, bob=3)
+    log = run_chat(alice, bob, eve("1c", "drop", drop=2))
+    assert bob.messages == ["one"]
+    assert len(bob.rejections) == 2
+    assert all("unexpected sequence number" in r for r in bob.rejections)
+    assert any("DROPPED" in line for line in log)
+
+
+def test_stage1c_passive_eve_sees_dir_and_seq(psk):
+    alice, bob = parties("1c", psk)
+    log = run_chat(alice, bob, eve("1c", "passive"))
+    assert bob.messages == [PAY]
+    assert any("dir[1]=00" in line and "seq[8]=" in line for line in log)
+    assert not any(PAY in line for line in log)

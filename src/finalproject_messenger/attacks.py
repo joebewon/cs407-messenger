@@ -7,19 +7,20 @@ see Alice's or Bob's keys.
 
 from abc import ABC, abstractmethod
 
-from finalproject_messenger.channel import Reject, parse_1a, parse_1b
+from finalproject_messenger.channel import Reject, parse_1a, parse_1b, parse_1c
 from finalproject_messenger.crypto import BLOCK_SIZE
 from finalproject_messenger.eve import Console, Direction, other
 
-MODES = ("passive", "tamper", "replay", "reflect")
-FRAME_ATTACKS = ("passive", "tamper", "replay", "reflect")  # stages 1a to 1c
+MODES = ("passive", "tamper", "replay", "reflect", "drop")
+FRAME_ATTACKS = ("passive", "tamper", "replay", "reflect", "drop")  # stages 1a-1c
 AVAILABLE = {
     "0": ("passive", "tamper"),
     "1a": FRAME_ATTACKS,
     "1b": FRAME_ATTACKS,
+    "1c": FRAME_ATTACKS,
 }
-PARSERS = {"1a": parse_1a, "1b": parse_1b}  # how each stage's data frame splits
-IV_OFFSET = {"1a": 0, "1b": 0}  # where the IV starts in a data frame body
+PARSERS = {"1a": parse_1a, "1b": parse_1b, "1c": parse_1c}  # data frame layouts
+IV_OFFSET = {"1a": 0, "1b": 0, "1c": 1 + 8}  # where the IV starts: after dir, seq
 
 Out = list[tuple[Direction, bytes]]  # frames to send on, with their directions
 
@@ -167,6 +168,25 @@ class Reflect(Attack):
         return [(direction, body), (other(direction), body)]
 
 
+class Drop(Attack):
+    """Silently drop the ``n``-th alice -> bob frame (counting from 1)."""
+
+    def __init__(self, console: Console, stage: str, n: int) -> None:
+        super().__init__(console, stage)
+        self.n = n
+        self.seen = 0
+
+    def on_frame(self, direction: Direction, body: bytes) -> Out:
+        self.observe(direction, body)
+        if direction != "a2b":
+            return [(direction, body)]
+        self.seen += 1
+        if self.seen != self.n:
+            return [(direction, body)]
+        self.console.act(direction, f"DROPPED alice's frame number {self.n}")
+        return []
+
+
 def make_attack(
     stage: str,
     mode: str,
@@ -175,6 +195,7 @@ def make_attack(
     replace: list[tuple[str, str]] | None = None,
     known: str | None = None,
     want: str | None = None,
+    drop: int | None = None,
 ) -> Attack:
     """Return Eve's attack for ``stage`` and ``mode``, or raise ValueError."""
     if mode not in AVAILABLE.get(stage, ()):
@@ -188,6 +209,10 @@ def make_attack(
         return Replay(console, stage)
     if mode == "reflect":
         return Reflect(console, stage)
+    if mode == "drop":
+        if drop is None or drop < 1:
+            raise ValueError("--mode drop needs --drop N, with N >= 1")
+        return Drop(console, stage, drop)
     if stage == "0":
         if not replace:
             raise ValueError("--mode tamper at stage 0 needs at least one --replace")

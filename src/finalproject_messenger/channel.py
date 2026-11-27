@@ -22,7 +22,7 @@ from finalproject_messenger.crypto import (
 
 STAGES = ("0", "1a", "1b", "1c", "2", "3")
 ROLES = ("initiator", "responder")  # Alice is the initiator, Bob the responder
-PSK_STAGES = ("1a", "1b")  # stages that run on a pre-shared key
+PSK_STAGES = ("1a", "1b", "1c")  # stages that run on a pre-shared key
 
 
 class Reject(Exception):
@@ -150,6 +150,76 @@ class EncryptThenMacChannel(EncryptOnlyChannel):
         return self.decrypt(iv, ct)
 
 
+# ---------------------------------------------------------------- stage 1c
+
+INITIATOR_TO_RESPONDER = b"\x00"
+RESPONDER_TO_INITIATOR = b"\x01"
+SEQ_SIZE = 8
+
+
+class Frame1c(NamedTuple):
+    dir: bytes
+    seq: bytes
+    iv: bytes
+    ct: bytes
+    tag: bytes
+
+
+def parse_1c(body: bytes) -> Frame1c:
+    """Split ``dir(1) || seq(8) || iv(16) || ct || tag(32)``."""
+    if len(body) < 1 + SEQ_SIZE + BLOCK_SIZE + BLOCK_SIZE + TAG_SIZE:
+        raise Reject("body too short for dir, seq, iv, one block and a tag")
+    iv, ct, tag = parse_1b(body[1 + SEQ_SIZE :])
+    return Frame1c(body[:1], body[1 : 1 + SEQ_SIZE], iv, ct, tag)
+
+
+class SessionChannel(EncryptThenMacChannel):
+    """Stage 1c: body = dir || seq || iv || ct || tag.
+
+    tag = HMAC(k_M, dir || seq || iv || ct). Each side counts the frames it has
+    sent and received; a frame is accepted only from the other direction and
+    only with the next sequence number. A rejected frame changes no counter.
+    """
+
+    TYPE = b""  # stage 2 puts the DATA type byte in front of every data frame
+
+    def __init__(self, keys: Keys | None, role: str) -> None:
+        super().__init__(keys)
+        initiator = role == "initiator"
+        self.send_dir = INITIATOR_TO_RESPONDER if initiator else RESPONDER_TO_INITIATOR
+        self.recv_dir = RESPONDER_TO_INITIATOR if initiator else INITIATOR_TO_RESPONDER
+        self.send_seq = 0  # frames we have sent
+        self.recv_seq = 0  # frames we have accepted
+
+    def parse(self, body: bytes) -> Frame1c:
+        return parse_1c(body)
+
+    def seal(self, plaintext: bytes) -> bytes:
+        iv, ct = cbc_encrypt(self.keys.enc, plaintext)
+        header = self.TYPE + self.send_dir + self.send_seq.to_bytes(SEQ_SIZE, "big")
+        self.send_seq += 1
+        authenticated = header + iv + ct
+        return authenticated + mac(self.keys.mac, authenticated)
+
+    def open(self, body: bytes) -> bytes:
+        frame = self.parse(body)
+        header = self.TYPE + frame.dir + frame.seq
+        # 1. The tag, over everything but itself.
+        if not mac_ok(self.keys.mac, header + frame.iv + frame.ct, frame.tag):
+            raise Reject("bad tag")
+        # 2. The direction: one of our own frames sent back to us fails here.
+        if frame.dir != self.recv_dir:
+            raise Reject(f"wrong direction 0x{frame.dir.hex()} (a reflected frame)")
+        # 3. The sequence number: replays, reordering and gaps fail here.
+        seq = int.from_bytes(frame.seq, "big")
+        if seq != self.recv_seq:
+            raise Reject(f"unexpected sequence number {seq}, expected {self.recv_seq}")
+        # 4. Only now decrypt, and only an accepted frame moves the counter.
+        plaintext = self.decrypt(frame.iv, frame.ct)
+        self.recv_seq += 1
+        return plaintext
+
+
 def make_channel(stage: str, role: str, *, psk: Keys | None = None) -> Channel:
     """Return the channel for ``stage`` ("0", "1a", ...) and ``role``.
 
@@ -167,4 +237,6 @@ def make_channel(stage: str, role: str, *, psk: Keys | None = None) -> Channel:
         return EncryptOnlyChannel(psk)
     if stage == "1b":
         return EncryptThenMacChannel(psk)
+    if stage == "1c":
+        return SessionChannel(psk, role)
     raise NotImplementedError(f"stage {stage} is not implemented yet")

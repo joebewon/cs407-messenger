@@ -102,3 +102,43 @@ uv run messenger bob   --stage 1b
 uv run messenger eve   --stage 1b --mode reflect
 uv run messenger alice --stage 1b --connect 127.0.0.1:9001
 ```
+
+## Stage 1c (sequence numbers and direction)
+
+Same `keys/psk.bin`. Alice types `pay bob 100 usd` in each beat.
+
+Beat 1, tamper rejected: Bob prints `rejected a frame from alice: bad tag`.
+
+```sh
+uv run messenger bob   --stage 1c
+uv run messenger eve   --stage 1c --mode tamper --known "pay bob 100 usd" --want "pay eve 900 usd"
+uv run messenger alice --stage 1c --connect 127.0.0.1:9001
+```
+
+Beat 2, replay rejected: Bob shows the message once, then
+`rejected a frame from alice: unexpected sequence number 0, expected 1`.
+Type a second line to show the session survives.
+
+```sh
+uv run messenger bob   --stage 1c
+uv run messenger eve   --stage 1c --mode replay
+uv run messenger alice --stage 1c --connect 127.0.0.1:9001
+```
+
+Beat 3, reflect rejected: Alice prints
+`rejected a frame from bob: wrong direction 0x00 (a reflected frame)`.
+
+```sh
+uv run messenger bob   --stage 1c
+uv run messenger eve   --stage 1c --mode reflect
+uv run messenger alice --stage 1c --connect 127.0.0.1:9001
+```
+
+Beat 4, drop detected: Alice types `one`, `two`, `three`. Eve drops `two`; Bob
+shows `one`, then rejects `three` with `unexpected sequence number 2, expected 1`.
+
+```sh
+uv run messenger bob   --stage 1c
+uv run messenger eve   --stage 1c --mode drop --drop 2
+uv run messenger alice --stage 1c --connect 127.0.0.1:9001
+```

@@ -87,6 +87,7 @@ def run_eve(args: argparse.Namespace) -> None:
         replace=args.replace,
         known=args.known,
         want=args.want,
+        drop=args.drop,
     )
     with eve.listen(args.listen) as listener:
         console.info(
@@ -150,6 +151,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--known", help="IV flip: the first 16 bytes Eve believes Alice sends"
     )
     eve_parser.add_argument("--want", help="IV flip: what Eve wants Bob to see")
+    eve_parser.add_argument(
+        "--drop", type=int, metavar="N", help="drop mode: drop alice's N-th frame"
+    )
     eve_parser.add_argument("--no-color", action="store_true")
     eve_parser.set_defaults(run=run_eve)
 

@@ -12,6 +12,7 @@ from finalproject_messenger.channel import (
     PlaintextChannel,
     Reject,
     make_channel,
+    parse_1c,
 )
 
 
@@ -129,3 +130,81 @@ def test_1b_accepts_replay_and_reflection(psk):
     body = alice.seal(b"hi")
     assert bob.open(body) == bob.open(body) == b"hi"
     assert alice.open(body) == b"hi"
+
+
+# ---------------------------------------------------------------- stage 1c
+
+
+def session_pair(psk):
+    return make_channel("1c", "initiator", psk=psk), make_channel(
+        "1c", "responder", psk=psk
+    )
+
+
+def test_1c_round_trip_both_directions(psk):
+    alice, bob = session_pair(psk)
+    for message in MESSAGES:
+        assert bob.open(alice.seal(message)) == message
+        assert alice.open(bob.seal(message)) == message
+    assert alice.send_seq == alice.recv_seq == len(MESSAGES)
+
+
+def test_1c_header_layout(psk):
+    alice, bob = session_pair(psk)
+    alice.seal(b"first")
+    frame = parse_1c(alice.seal(b"second"))
+    assert frame.dir == b"\x00" and frame.seq == (1).to_bytes(8, "big")
+    assert parse_1c(bob.seal(b"x")).dir == b"\x01"
+
+
+def test_1c_any_flipped_byte_is_rejected_and_counter_unchanged(psk):
+    """Covers dir, seq, iv, ct and tag."""
+    alice, bob = session_pair(psk)
+    body = alice.seal(b"pay bob 100 usd")
+    assert_every_flip_rejected(bob, body)
+    assert bob.recv_seq == 0
+    assert bob.open(body) == b"pay bob 100 usd"
+
+
+def test_1c_replay_is_rejected_and_session_survives(psk):
+    alice, bob = session_pair(psk)
+    first = alice.seal(b"one")
+    assert bob.open(first) == b"one"
+    with pytest.raises(Reject, match="unexpected sequence number 0, expected 1"):
+        bob.open(first)
+    assert bob.recv_seq == 1
+    assert bob.open(alice.seal(b"two")) == b"two"
+
+
+def test_1c_reflection_is_rejected(psk):
+    alice, _ = session_pair(psk)
+    with pytest.raises(Reject, match="wrong direction"):
+        alice.open(alice.seal(b"mine"))
+    assert alice.recv_seq == 0
+
+
+def test_1c_reordering_is_rejected(psk):
+    alice, bob = session_pair(psk)
+    first, second = alice.seal(b"one"), alice.seal(b"two")
+    with pytest.raises(Reject, match="unexpected sequence number 1, expected 0"):
+        bob.open(second)
+    assert bob.open(first) == b"one"
+    assert bob.open(second) == b"two"
+
+
+def test_1c_frames_after_a_gap_are_rejected(psk):
+    alice, bob = session_pair(psk)
+    bodies = [alice.seal(m) for m in (b"one", b"two", b"three", b"four")]
+    assert bob.open(bodies[0]) == b"one"
+    for later in bodies[2:]:  # bodies[1] was dropped
+        with pytest.raises(Reject, match="expected 1"):
+            bob.open(later)
+    assert bob.recv_seq == 1
+
+
+def test_1c_rejects_malformed_bodies(psk):
+    alice, bob = session_pair(psk)
+    body = alice.seal(b"hello")
+    for bad in [b"", body[:9], body[:-1], body[:-33], body + b"x"]:
+        with pytest.raises(Reject):
+            bob.open(bad)
