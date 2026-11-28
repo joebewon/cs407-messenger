@@ -26,6 +26,7 @@ def parties(stage, psk=None, alice_lines=(PAY,), bob_lines=("hello alice",), **e
         make_channel(stage, "responder", psk=psk),
         list(bob_lines),
         expect.get("bob", 1),
+        service=True,  # Bob runs the payment service
     )
     return alice, bob
 
@@ -42,6 +43,19 @@ def test_stage0_direct():
     run_chat(alice, bob)
     assert bob.messages == [PAY]
     assert alice.messages == ["hello alice"]
+    assert bob.executed == [PAY]
+    assert bob.ledger == "bob 100 usd"
+    assert alice.executed == []  # Alice runs no service
+
+
+def test_chat_lines_are_not_executed_and_bad_orders_are_refused():
+    lines = ("hello bob", "pay bob 1oo usd", "pay bob 5 usd")
+    alice, bob = parties("0", alice_lines=lines, bob=3)
+    run_chat(alice, bob)
+    assert bob.messages == list(lines)  # every line is still shown as chat
+    assert bob.executed == ["pay bob 5 usd"]
+    assert bob.ledger == "bob 5 usd"
+    assert any("rejected malformed command" in line for line in bob.output)
 
 
 def test_stage0_passive_eve_reads_everything():
@@ -59,6 +73,8 @@ def test_stage0_tamper_rewrites_text():
         alice, bob, eve("0", "tamper", replace=[("bob", "eve"), ("100", "900")])
     )
     assert bob.messages == [WANT]
+    assert bob.executed == [WANT]  # Bob's service pays Eve
+    assert bob.ledger == "eve 900 usd"
     assert alice.messages == ["hello alice"]
     assert any(f"REWROTE {PAY!r} -> {WANT!r}" in line for line in log)
 
@@ -93,6 +109,8 @@ def test_stage1a_iv_flip_succeeds(psk):
     alice, bob = parties("1a", psk)
     run_chat(alice, bob, eve("1a", "tamper", known=PAY, want=WANT))
     assert bob.messages == [WANT]
+    assert bob.executed == [WANT]  # no key, yet Eve chose the payee and amount
+    assert bob.ledger == "eve 900 usd"
     assert bob.rejections == []
     assert alice.messages == ["hello alice"]
 
@@ -104,6 +122,7 @@ def test_stage1b_iv_flip_is_rejected(psk):
     alice, bob = parties("1b", psk)
     run_chat(alice, bob, eve("1b", "tamper", known=PAY, want=WANT))
     assert bob.messages == []
+    assert bob.executed == []
     assert len(bob.rejections) == 1 and "bad tag" in bob.rejections[0]
     assert alice.messages == ["hello alice"]
 
@@ -112,6 +131,8 @@ def test_stage1b_replay_succeeds(psk):
     alice, bob = parties("1b", psk, bob=2)
     run_chat(alice, bob, eve("1b", "replay"))
     assert bob.messages == [PAY, PAY]
+    assert bob.executed == [PAY, PAY]  # one order, paid twice
+    assert bob.ledger == "bob 200 usd"
     assert bob.rejections == []
 
 
@@ -138,6 +159,8 @@ def test_stage1c_replay_is_rejected(psk):
     alice, bob = parties("1c", psk, alice_lines=(PAY, "second"), bob=4)
     log = run_chat(alice, bob, eve("1c", "replay"))
     assert bob.messages == [PAY, "second"]
+    assert bob.executed == [PAY]  # the replayed copy is never executed
+    assert bob.ledger == "bob 100 usd"
     assert len(bob.rejections) == 2
     assert all("unexpected sequence number" in r for r in bob.rejections)
     assert any("REPLAYED" in line for line in log)
@@ -193,6 +216,7 @@ def test_stage2_mitm_reads_and_rewrites_everything():
     alice, bob = parties("2")
     log = run_chat(alice, bob, eve("2", "mitm", replace=[("bob", "eve")]))
     assert bob.messages == ["pay eve 100 usd"]  # the substitution arrived
+    assert bob.executed == ["pay eve 100 usd"]
     assert alice.messages == ["hello alice"]
     assert bob.rejections == alice.rejections == []
     assert any(f"READ plaintext {PAY!r}" in line for line in log)
@@ -210,7 +234,9 @@ def parties3(identities, fingerprints):
         )
 
     alice = Party("bob", channel("initiator", "alice", "bob"), [PAY])
-    bob = Party("alice", channel("responder", "bob", "alice"), ["hello alice"])
+    bob = Party(
+        "alice", channel("responder", "bob", "alice"), ["hello alice"], service=True
+    )
     return alice, bob
 
 
@@ -218,6 +244,7 @@ def test_stage3_direct(identities, fingerprints):
     alice, bob = parties3(identities, fingerprints)
     run_chat(alice, bob)
     assert bob.messages == [PAY]
+    assert bob.executed == [PAY]
     assert alice.messages == ["hello alice"]
 
 
@@ -233,6 +260,7 @@ def test_stage3_passive_eve_learns_nothing(identities, fingerprints):
 
 def assert_nothing_accepted(alice, bob):
     assert alice.messages == bob.messages == []
+    assert bob.executed == []
     assert alice.rejections == bob.rejections == []
     assert not any("no more messages" in line for line in alice.output + bob.output)
 

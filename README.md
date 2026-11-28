@@ -13,6 +13,30 @@ uv sync
 uv run pytest -q
 ```
 
+## Bob's payment service
+
+Bob runs a payment service. Alice sends it orders in a published format,
+
+```
+pay <payee> <amount> <currency>      e.g.  pay bob 100 usd
+```
+
+(lowercase `pay`, payee `[a-z]+`, a positive whole amount, a three-letter
+lowercase currency, single spaces; see "Application layer" in
+[docs/PROTOCOL.md](docs/PROTOCOL.md)). Every message Bob accepts is shown as
+before, and if it is an order his service executes it and prints the running
+total per payee:
+
+```
+alice> pay bob 100 usd
+bob: executing: pay bob 100 usd
+bob: ledger: bob 100 usd
+```
+
+Any other line is plain chat. A `pay` line that breaks the format prints
+`bob: rejected malformed command: ...` and executes nothing. The format is
+public (Kerckhoffs' principle), so Eve knows exactly what to aim for.
+
 ## Stage 0 (plaintext)
 
 Each command runs in its own terminal. Type a line and press Enter to send it;
@@ -39,7 +63,8 @@ uv run messenger alice --stage 0 --connect 127.0.0.1:9001
 ### Through Eve, tamper
 
 Eve rewrites text in transit. If Alice sends `pay bob 100 usd`, Bob sees
-`pay eve 900 usd`:
+`alice> pay eve 900 usd` and his service pays Eve:
+`bob: executing: pay eve 900 usd`, `bob: ledger: eve 900 usd`.
 
 ```sh
 uv run messenger bob   --stage 0 --listen 127.0.0.1:9000
@@ -67,7 +92,8 @@ uv run messenger alice --stage 1a --connect 127.0.0.1:9001
 ```
 
 Beat 2, tamper: Eve flips IV bits. Alice types `pay bob 100 usd`; Bob shows
-`pay eve 900 usd` with no warning.
+`pay eve 900 usd` with no warning and executes it:
+`bob: executing: pay eve 900 usd`, `bob: ledger: eve 900 usd`.
 
 ```sh
 uv run messenger bob   --stage 1a
@@ -79,7 +105,8 @@ uv run messenger alice --stage 1a --connect 127.0.0.1:9001
 
 Same `keys/psk.bin`. Alice types `pay bob 100 usd` in each beat.
 
-Beat 1, tamper is now rejected: Bob prints `rejected a frame from alice: bad tag`.
+Beat 1, tamper is now rejected: Bob prints `rejected a frame from alice: bad tag`
+and executes nothing.
 
 ```sh
 uv run messenger bob   --stage 1b
@@ -87,7 +114,8 @@ uv run messenger eve   --stage 1b --mode tamper --known "pay bob 100 usd" --want
 uv run messenger alice --stage 1b --connect 127.0.0.1:9001
 ```
 
-Beat 2, replay succeeds: Bob shows the message twice.
+Beat 2, replay succeeds: Bob shows the message twice and pays twice. His
+ledger goes from `bob: ledger: bob 100 usd` to `bob: ledger: bob 200 usd`.
 
 ```sh
 uv run messenger bob   --stage 1b
@@ -115,9 +143,10 @@ uv run messenger eve   --stage 1c --mode tamper --known "pay bob 100 usd" --want
 uv run messenger alice --stage 1c --connect 127.0.0.1:9001
 ```
 
-Beat 2, replay rejected: Bob shows the message once, then
-`rejected a frame from alice: unexpected sequence number 0, expected 1`.
-Type a second line to show the session survives.
+Beat 2, replay rejected: Bob shows the message once and executes it once
+(`bob: ledger: bob 100 usd`), then prints
+`rejected a frame from alice: unexpected sequence number 0, expected 1`; the
+ledger stays at `bob 100 usd`. Type a second line to show the session survives.
 
 ```sh
 uv run messenger bob   --stage 1c
@@ -158,7 +187,7 @@ uv run messenger alice --stage 2 --connect 127.0.0.1:9001
 
 Beat 2, man in the middle: Eve runs one handshake with each side, prints
 `READ plaintext 'pay bob 100 usd'`, and Bob shows `pay eve 900 usd` with no
-warning on either side.
+warning on either side, and executes it (`bob: ledger: eve 900 usd`).
 
 ```sh
 uv run messenger bob   --stage 2
@@ -286,8 +315,8 @@ is in the middle. Type `pay bob 100 usd`:
 sudo scripts/in_ns.sh alice .venv/bin/messenger alice --stage 0 --connect 10.0.0.2:9000
 ```
 
-Bob's terminal shows `connection from 10.0.0.1` (the SNAT) and `alice> pay eve
-900 usd` (the tamper). Eve's terminal shows `intercepted alice's connection to
+Bob's terminal shows `connection from 10.0.0.1` (the SNAT), `alice> pay eve
+900 usd` (the tamper) and `bob: executing: pay eve 900 usd`. Eve's terminal shows `intercepted alice's connection to
 10.0.0.2:9000`.
 
 **9 — Tear down.** Ctrl-C the spoofer first: it re-ARPs both sides, so the

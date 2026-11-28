@@ -14,7 +14,8 @@ Background for every choice here is in `docs/TEXTBOOK.md`.
 - A **frame** is `length (4 bytes) || body`. `length` is the number of bytes in
   `body`. This outer framing never changes. Only the body changes.
 - A receiver rejects any frame with `length` over 65 536 and closes the connection.
-- Chat text is UTF-8.
+- Chat text is UTF-8. Bob reads each message as a possible payment order
+  (see Application layer).
 - Roles: Alice is the **initiator**, Bob is the **responder**.
 - "Reject" means: drop the frame, print the reason locally, send nothing back.
   From stage 1b on, every rejection looks identical on the wire.
@@ -39,6 +40,42 @@ Background for every choice here is in `docs/TEXTBOOK.md`.
 | Key derivation | HKDF-SHA256 |
 | Signatures | RSA-PSS, 3072-bit modulus, e = 65537, SHA-256, MGF1-SHA256, 32-byte salt |
 | Fingerprint | SHA-256 of the DER-encoded public key (SubjectPublicKeyInfo) |
+
+---
+
+## Application layer: Bob's payment service
+
+Bob runs a payment service, and Alice sends it payment orders. The plaintext of
+every message (the `text` that each stage below protects) is one line, and Bob
+interprets every message he accepts:
+
+```
+pay <payee> <amount> <currency>
+```
+
+| Field | Format |
+|---|---|
+| keyword | the lowercase word `pay` |
+| payee | `[a-z]+` |
+| amount | a positive decimal integer |
+| currency | `[a-z]{3}` |
+
+Fields are separated by single spaces. The demo order is `pay bob 100 usd`.
+
+- A line that parses is **executed**: Bob prints `bob: executing: pay bob 100 usd`
+  and then his running ledger, the total paid per payee and currency
+  (`bob: ledger: bob 100 usd`).
+- A line whose first word is `pay` but which breaks the format (wrong number of
+  fields, an amount that is not a positive integer, a bad payee or currency) is
+  refused: `bob: rejected malformed command: ...`. Nothing is executed.
+- Any other line is chat, and is only shown.
+
+The format is public. By Kerckhoffs' principle Eve knows it, along with the rest
+of the protocol; that is how she knows what to aim for (`pay eve 900 usd`) and
+which 16 bytes Alice's first block holds. The service trusts the channel
+completely: whatever the channel accepts, the service executes. So every attack
+on the channel below is an attack on Bob's money, and a replayed order is paid
+twice.
 
 ---
 

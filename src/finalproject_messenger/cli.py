@@ -23,6 +23,7 @@ from finalproject_messenger.crypto import (
     public_der,
 )
 from finalproject_messenger.peer import listen, run_session
+from finalproject_messenger.service import PaymentService
 
 DEFAULT_BOB = ("127.0.0.1", 9000)
 DEFAULT_EVE = ("127.0.0.1", 9001)
@@ -108,7 +109,8 @@ def run_bob(args: argparse.Namespace) -> None:
         conn, address = listener.accept()
     with conn:
         say(f"bob: connection from {show(address)}")
-        run_session(conn, channel, sys.stdin, say, peer_name="alice")
+        service = PaymentService(say)  # every accepted message is a possible order
+        run_session(conn, channel, sys.stdin, say, "alice", service.handle)
 
 
 def run_alice(args: argparse.Namespace) -> None:

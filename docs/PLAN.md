@@ -33,9 +33,14 @@ is the project.
 
 One codebase, three roles, each its own OS process.
 
+The story: Bob runs a payment service with a published command format, and
+Alice sends it payment orders (`pay bob 100 usd`). Bob executes whatever his
+channel accepts, so each attack below is measured in money: a tampered order
+pays Eve, a replayed one pays twice.
+
 | Role | Does | Listens |
 |---|---|---|
-| `bob` | Accepts one connection, then chats | TCP 9000 |
+| `bob` | Accepts one connection, then chats; his payment service executes every `pay <payee> <amount> <currency>` order he accepts | TCP 9000 |
 | `alice` | Connects to Bob's address, then chats | no |
 | `eve` | TCP proxy between them, with a mode per attack | TCP 9001 |
 

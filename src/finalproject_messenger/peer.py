@@ -31,6 +31,7 @@ def run_session(
     lines: Iterable[str],
     output: Output,
     peer_name: str,
+    on_message: Output | None = None,
 ) -> None:
     """Chat over the connected ``sock`` until the peer closes the connection.
 
@@ -41,6 +42,9 @@ def run_session(
 
     Receiving is the thread that decides when the session ends, so a peer that
     hangs up ends the session even while the sender waits for more input.
+
+    Each accepted message is shown, then passed to ``on_message`` if given
+    (Bob's payment service). Rejected frames never reach it.
 
     If the handshake fails, nothing is sent or shown: the session ends at once
     and the caller closes the connection.
@@ -54,7 +58,7 @@ def run_session(
         target=_send_lines, args=(sock, channel, lines, output), daemon=True
     )
     sender.start()
-    _receive_until_closed(sock, channel, output, peer_name)
+    _receive_until_closed(sock, channel, output, peer_name, on_message)
 
 
 def _send_lines(
@@ -75,7 +79,11 @@ def _send_lines(
 
 
 def _receive_until_closed(
-    sock: socket.socket, channel: Channel, output: Output, peer_name: str
+    sock: socket.socket,
+    channel: Channel,
+    output: Output,
+    peer_name: str,
+    on_message: Output | None,
 ) -> None:
     """Display incoming messages until the peer closes or the stream breaks."""
     while True:
@@ -98,4 +106,7 @@ def _receive_until_closed(
             # Per the spec: drop the frame, report locally, send nothing back.
             output(f"[warning: rejected a frame from {peer_name}: {reject.reason}]")
             continue
-        output(f"{peer_name}> {plaintext.decode('utf-8')}")
+        text = plaintext.decode("utf-8")
+        output(f"{peer_name}> {text}")
+        if on_message is not None:
+            on_message(text)

@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterator
 from finalproject_messenger import eve
 from finalproject_messenger.channel import Channel
 from finalproject_messenger.peer import listen, run_session
+from finalproject_messenger.service import PaymentService
 
 TIMEOUT = 5.0
 ANY_PORT = ("127.0.0.1", 0)
@@ -17,10 +18,16 @@ class Party:
 
     An event is a message shown from the peer or a rejected frame. Waiting
     before half-closing keeps the test independent of which side finishes first.
+    With ``service=True`` the party runs Bob's payment service on what it accepts.
     """
 
     def __init__(
-        self, peer_name: str, channel: Channel, lines: list[str], expect: int = 1
+        self,
+        peer_name: str,
+        channel: Channel,
+        lines: list[str],
+        expect: int = 1,
+        service: bool = False,
     ) -> None:
         self.peer_name = peer_name
         self.channel = channel
@@ -29,6 +36,7 @@ class Party:
         self.output: list[str] = []
         self.events = 0
         self.done = threading.Event()
+        self.service = PaymentService(self.write) if service else None
         if expect == 0:
             self.done.set()
 
@@ -46,13 +54,29 @@ class Party:
     def chat(self, sock: socket.socket) -> None:
         with sock:
             sock.settimeout(TIMEOUT)
-            run_session(sock, self.channel, self.lines(), self.write, self.peer_name)
+            on_message = self.service.handle if self.service else None
+            run_session(
+                sock, self.channel, self.lines(), self.write, self.peer_name, on_message
+            )
 
     @property
     def messages(self) -> list[str]:
         """The texts shown as coming from the peer."""
         prefix = f"{self.peer_name}> "
         return [line[len(prefix) :] for line in self.output if line.startswith(prefix)]
+
+    @property
+    def executed(self) -> list[str]:
+        """The payment orders the service executed, in order."""
+        prefix = "bob: executing: "
+        return [line[len(prefix) :] for line in self.output if line.startswith(prefix)]
+
+    @property
+    def ledger(self) -> str | None:
+        """The ledger as last printed, e.g. ``bob 100 usd``."""
+        prefix = "bob: ledger: "
+        lines = [line[len(prefix) :] for line in self.output if line.startswith(prefix)]
+        return lines[-1] if lines else None
 
     @property
     def rejections(self) -> list[str]:
