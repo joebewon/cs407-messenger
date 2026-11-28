@@ -158,7 +158,9 @@ def explain_no_stored_key(
             except Reject, HandshakeError:
                 continue
             keys_seen[fingerprint(pk)] = "alice" if body[:1] == HELLO else "bob"
-    console.info(f"recorded {data} encrypted DATA frames; no stored key opens them:")
+    console.info(
+        f"recorded {data} encrypted DATA frame{'' if data == 1 else 's'}; no stored key opens {'it' if data == 1 else 'them'}:"
+    )
     console.info("  each is sealed with k_E || k_M = HKDF(Z, salt = A || B),")
     console.info("  where Z = X25519(a, B) = X25519(b, A).")
     console.info("  A and B are the shares above, public; Z needs a or b as well.")
