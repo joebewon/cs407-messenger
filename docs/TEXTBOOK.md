@@ -8,8 +8,10 @@ Probability and algebra steps are cited by rule label, for example "LTP (B4)" or
 "Sim (G6)". Every label used here is stated in the Appendix.
 
 The chapters follow the stages of the demo (see `PLAN.md` and `PROTOCOL.md`).
-Each one answers three questions: what does the adversary get to do, what does
-the definition promise, and what does it not promise. The last question is where
+Chapter 1 is stage 0: no cryptography and no assumed background, only how Eve
+gets onto the network path and what she can then do. Each later stage chapter
+answers three questions: what does the adversary get to do, what does the
+definition promise, and what does it not promise. The last question is where
 each of Eve's attacks comes from.
 
 Sigma protocols, Fiat-Shamir, Schnorr signatures and certificates are outside
@@ -17,20 +19,302 @@ this document, because the project does not use them.
 
 ## Contents
 
-1. The setting
-2. Stage 1a: encryption and what CPA security leaves out
-3. Stage 1b: message authentication and authenticated encryption
-4. Stage 1c: sessions
-5. Stage 2: key exchange
-6. Stage 3: signatures and authenticated key exchange
-7. Summary: which result backs which stage
-8. Appendix: rules
+1. Stage 0: no protection, and how Eve gets in
+2. The setting
+3. Stage 1a: encryption and what CPA security leaves out
+4. Stage 1b: message authentication and authenticated encryption
+5. Stage 1c: sessions
+6. Stage 2: key exchange
+7. Stage 3: signatures and authenticated key exchange
+8. Summary: which result backs which stage
+9. Appendix: rules
 
 ---
 
-## 1. The setting
+## 1. Stage 0: no protection, and how Eve gets in
 
-### 1.1 The adversary
+This chapter uses no cryptography and assumes no background in networking or
+security. It shows what happens when two programs exchange messages with no
+protection at all, and how a third machine on the same network inserts itself
+into the conversation. Every step described here is one the demo performs.
+
+The point of the chapter is its conclusion: once Eve is on the path, she
+controls the conversation completely, and getting on the path takes no secret
+and no luck. Everything after this chapter is a response to that fact.
+
+Networking facts are cited to the standards that define them (RFCs, published
+by the Internet Engineering Task Force). Where the behaviour is specific to
+Linux, the text says so.
+
+### 1.1 Messages are bytes
+
+A chat message is text. A network carries **bytes**: numbers from 0 to 255,
+conventionally written as two hexadecimal digits (`00` to `ff`). Text is turned
+into bytes by an **encoding**; this project uses UTF-8, in which each ordinary
+English character is one byte. The message
+
+```
+pay bob 100 usd
+```
+
+is the 15 bytes
+
+```
+70 61 79 20 62 6f 62 20 31 30 30 20 75 73 64
+p  a  y     b  o  b     1  0  0     u  s  d
+```
+
+The connection between Alice and Bob delivers a continuous stream of bytes
+with no built-in notion of where one message ends and the next begins (§1.2).
+So each message is sent as a **frame**: a 4-byte **length**, then that many bytes
+of **body** (`PROTOCOL.md`, "Conventions"). At stage 0 the body is the text
+itself:
+
+```
+00 00 00 0f | 70 61 79 20 62 6f 62 20 31 30 30 20 75 73 64
+length = 15 | body
+```
+
+The receiver reads 4 bytes, learns that 15 more follow, reads them, and displays
+the text. There is nothing else in the frame. Anyone who obtains these 19 bytes
+can read the message, and anyone who can change them changes what Bob reads.
+
+### 1.2 How the bytes travel
+
+Getting bytes from one program to another is split into **layers**. Each layer
+solves one problem and hands its data to the layer below, which wraps it in a
+header of its own. This wrapping is called **encapsulation**. The receiver
+unwraps in the opposite order.
+
+| Layer | Problem it solves | How it names the endpoints | Standard |
+|---|---|---|---|
+| Application | what the bytes mean (our frames) | (none of its own) | `PROTOCOL.md` |
+| TCP | a reliable, ordered byte stream between two programs | IP address and **port** (a number naming one program on a machine) | RFC 9293 |
+| IP | delivery between machines, possibly across many networks | **IP address**, e.g. `10.0.0.2` | RFC 791 |
+| Ethernet | delivery between machines on one local network | **MAC address**, e.g. `02:00:00:00:00:02` | IEEE 802.3 |
+
+So when Alice sends a frame to Bob, the frame becomes the payload of a TCP
+segment addressed to port 9000, which becomes the payload of an IP packet
+addressed to `10.0.0.2`, which becomes the payload of an Ethernet frame
+addressed to Bob's MAC address. (The word "frame" is used for both our
+application frames and Ethernet frames; the context always says which.)
+
+Two kinds of address are needed because they do different jobs. An IP address
+says *which machine*, anywhere. A MAC address says *which network card on this
+wire*, and it is what the local network hardware actually reads.
+
+**The demo's network.** The demo builds three separate machines inside one
+computer, using Linux **network namespaces**: each namespace has its own
+network cards, addresses and routing, and behaves as an independent computer on
+the network. The three are joined by a **bridge**, a virtual Ethernet switch,
+with no connection to any real network (`scripts/netns_up.sh`).
+
+| Machine | IP address | MAC address |
+|---|---|---|
+| Alice | `10.0.0.1` | `02:00:00:00:00:01` |
+| Bob | `10.0.0.2` | `02:00:00:00:00:02` |
+| Eve | `10.0.0.3` | `02:00:00:00:00:03` |
+
+The MAC addresses are chosen to be easy to read. Real ones are assigned by the
+card's manufacturer.
+
+**What a switch does.** A switch learns which of its ports each MAC address is
+reachable through, and forwards each Ethernet frame only out of the port where
+its destination MAC lives. A frame from Alice addressed to Bob's MAC therefore
+goes to Bob and **not** to Eve. Being on the same network is not enough to see
+other people's traffic. Eve has to arrange for the traffic to be addressed to
+her.
+
+### 1.3 ARP: finding the MAC address for an IP address
+
+Alice's program knows Bob's IP address, because that is what she typed. To put
+the packet on the wire she also needs Bob's MAC address. She finds it with the
+**Address Resolution Protocol** (ARP, RFC 826):
+
+1. Alice broadcasts a **request** to every machine on the network: "who has `10.0.0.2`? Tell `10.0.0.1`."
+2. Bob, who owns that address, sends a **reply**: "`10.0.0.2` is at `02:00:00:00:00:02`."
+3. Alice stores the answer in her **ARP cache** (Linux calls it the *neighbour table*) and uses it for every later frame to Bob, until the entry expires.
+
+The command `ip neigh` shows the cache. Before any attack, Alice's reads:
+
+```
+10.0.0.2 dev eth0 lladdr 02:00:00:00:00:02 REACHABLE
+```
+
+An ARP message is 28 bytes, carried directly inside an Ethernet frame:
+
+| Field | Bytes | Meaning |
+|---|---|---|
+| hardware type | 2 | `1` = Ethernet |
+| protocol type | 2 | `0x0800` = IPv4 |
+| hardware length | 1 | `6` (a MAC address is 6 bytes) |
+| protocol length | 1 | `4` (an IPv4 address is 4 bytes) |
+| operation | 2 | `1` = request, `2` = reply |
+| sender MAC | 6 | the MAC of the machine the message claims to be from |
+| sender IP | 4 | that machine's IP address |
+| target MAC | 6 | the MAC being asked about (zero in a request) |
+| target IP | 4 | the IP being asked about, or the one being answered |
+
+**ARP has no authentication.** Nothing in the message proves that the sender
+fields are true, and the receiver has no way to check them. Any machine on the
+network can send an ARP message claiming any IP address at any MAC address. The
+receiver records the claim.
+
+How a receiver treats unrequested ARP messages depends on the operating system.
+On the Linux kernels used for this project, a received ARP **request** makes the
+receiver record the request's sender IP and MAC, creating or overwriting the
+entry. An unrequested **reply** for an address already in the cache was ignored.
+The demo's spoofer therefore sends both kinds (`arp.py`, module docstring).
+
+### 1.4 Attack: ARP spoofing
+
+**Setting.** Eve is a third machine on the same local network. She knows Alice's
+and Bob's IP addresses, which are not secret. She holds no key, no password and
+no special access to either machine. She needs administrator rights only on her
+own machine, to send hand-built Ethernet frames.
+
+**Attack** (`messenger spoof`, in `arp.py`).
+
+1. **Learn the real MAC addresses.** Eve sends an ordinary ARP request for `10.0.0.1` and one for `10.0.0.2`, and notes the replies.
+2. **Poison both caches.** She sends Alice an ARP message whose sender fields say "`10.0.0.2` is at `02:00:00:00:00:03`", her own MAC, and sends Bob one saying "`10.0.0.1` is at `02:00:00:00:00:03`".
+3. **Keep it up.** She repeats step 2 every second, so that a genuine reply from Bob, or the entry expiring, cannot undo it for long.
+4. **Clean up.** When she stops, she sends the correct pairings several times, so both caches return to normal and no trace is left in them.
+
+**Result.** During the attack Alice's cache reads
+
+```
+10.0.0.2 dev eth0 lladdr 02:00:00:00:00:03 REACHABLE
+```
+
+Alice still sends to the IP address `10.0.0.2`, exactly as before, but every
+Ethernet frame carrying it is now addressed to Eve's MAC, and the switch
+faithfully delivers it to Eve. The same holds for Bob's frames to Alice. Neither
+program is told anything; only one line in each cache has changed, and nothing
+in normal use displays it.
+
+**Success probability.** $1$. There is nothing to guess. The attack works
+against any machine that accepts unauthenticated ARP messages, which is the
+default behaviour on ordinary networks.
+
+### 1.5 Taking over the connection
+
+ARP spoofing makes the packets arrive at Eve's machine, but they are still
+addressed, at the IP layer, to Bob. Four settings on Eve's own machine turn
+"packets arrive here" into "Eve's program holds the conversation"
+(`scripts/netns_up.sh`, `scripts/eve_intercept.sh`):
+
+| Setting | What it does | Why Eve needs it |
+|---|---|---|
+| IP forwarding on | packets addressed to other machines are passed on, not dropped | traffic Eve is not targeting keeps flowing, so nothing visibly breaks |
+| ICMP redirects off | the kernel does not send "you can reach that machine directly" notices | otherwise Eve's own kernel would tell Alice to bypass her |
+| `REDIRECT` rule | TCP packets to port 9000 are handed to Eve's program on port 9001 instead of being forwarded | Alice's connection request reaches Eve's program, not Bob |
+| `SNAT` rule | Eve's own connection to Bob is rewritten to carry Alice's address `10.0.0.1` as its source | Bob sees a connection from Alice |
+
+Eve's program then:
+
+1. **accepts** Alice's connection. Alice's machine completes the connection believing it is talking to `10.0.0.2`, because the replies carry that address;
+2. **asks her kernel where Alice was really going** (the `SO_ORIGINAL_DST` socket option, `transparent.py`) and gets `10.0.0.2:9000`;
+3. **opens her own connection** to Bob at that address. The `SNAT` rule makes it appear to come from `10.0.0.1`. Bob's replies go to `10.0.0.1`, which his poisoned cache maps to Eve's MAC, and Eve's kernel hands them back to her program.
+
+There are now two separate connections, and every byte between Alice and Bob
+passes through Eve's program:
+
+```
+  Alice  <--- connection 1 --->  Eve  <--- connection 2 --->  Bob
+  thinks she is talking to Bob        thinks he is talking to Alice
+```
+
+The demo's logs show both deceptions. Bob prints `connection from 10.0.0.1`,
+Alice's address, although Alice never connected to him. Eve prints
+`intercepted alice's connection to 10.0.0.2:9000`.
+
+The simpler localhost mode of the demo skips ARP spoofing and points Alice at
+Eve's port directly. It models the result of this section without performing
+it; everything from §1.6 on is identical in both modes.
+
+### 1.6 What Eve can do from the middle
+
+Eve's program reads each frame using the same framing code as Alice and Bob,
+since the format is public, and decides what to send on (`eve.py`). At stage 0
+the body is the plain text, so nothing stands in her way:
+
+| Eve can | Example | What Alice or Bob notices |
+|---|---|---|
+| read | log every message | nothing |
+| modify | turn `pay bob 100 usd` into `pay eve 900 usd` | nothing; the frame is well formed |
+| drop | discard a message | Bob never knew it was sent |
+| replay | deliver an old message again | Bob sees it twice and assumes Alice sent it twice |
+| reorder | deliver messages out of order | nothing |
+| inject | send a message Alice never wrote | nothing |
+| impersonate | answer Alice herself, with Bob absent | nothing |
+
+**The demo's attack** (`messenger eve --mode tamper --replace bob eve --replace 100 900`).
+Alice types `pay bob 100 usd`. Eve's console shows
+
+```
+[alice -> bob] 15 bytes: 'pay bob 100 usd'
+[alice -> bob] EVE REWROTE 'pay bob 100 usd' -> 'pay eve 900 usd'
+```
+
+and Bob's shows
+
+```
+bob: connection from 10.0.0.1
+alice> pay eve 900 usd
+```
+
+with no warning anywhere. From Bob's side, this is indistinguishable from Alice
+having typed `pay eve 900 usd`. Success probability $1$, at a cost of a few
+dozen lines of code.
+
+**Checksums are not protection.** TCP and IP carry checksums, and a beginner may
+expect them to catch the change. They are designed to detect accidental
+corruption on the wire, and anyone can compute them. Here the rewritten bytes
+are sent by Eve's own kernel, on her own connection to Bob, so Bob's checksums
+are correct by construction. Nothing at any layer below the application checks
+*who* produced the bytes.
+
+### 1.7 What must be done
+
+The lesson of this chapter is that **the network belongs to the adversary**.
+KL §1.2 opens the subject with this setting: parties communicating over a
+channel that an eavesdropper can monitor completely. This chapter shows that the
+assumption is not pessimism. Anyone who can place a machine on the local network
+gets the position in seconds, and the path between two real computers crosses
+many machines and networks that neither party controls.
+
+Securing every link is not an option. ARP can be hardened on one network that
+one administrator controls, but the parties cannot do that for every network
+their bytes cross. The protection must therefore travel **inside the messages**,
+so that it holds however the bytes are delivered and whoever delivers them.
+
+Two rules frame everything that follows.
+
+- **Kerckhoffs' principle (KL §1.2).** Eve knows the protocol and every line of the code; in this project it is public in the repository. Security may rest only on keys being secret.
+- **Eve is active.** She does not only read (a *passive* adversary); she modifies, drops, replays, reorders and injects (an *active* adversary). A defence that stops only reading leaves most of §1.6 in place.
+
+Read against the table in §1.6, the protection needs several distinct
+properties, and each later stage supplies one:
+
+| Property | Means | Stops | Stage |
+|---|---|---|---|
+| confidentiality | Eve cannot read the messages | read | 1a |
+| integrity | Eve cannot change a message undetected | modify, inject | 1b |
+| freshness and order | each message is accepted once, in order, from the right direction | replay, reorder, drop (detected) | 1c |
+| key agreement | the parties can obtain a shared secret over the network itself | the need to meet in advance | 2 |
+| authenticity | each party knows whom it shares that secret with | impersonate, man in the middle | 3 |
+
+Each property needs a precise definition before it can be achieved, because an
+informal goal cannot be proved, or even tested against an attack. The next
+chapter sets up how such definitions are written. The chapters after it build
+the properties in the order above. Each one fixes the previous stage's break,
+then shows the next attack the new stage still allows.
+
+---
+
+## 2. The setting
+
+### 2.1 The adversary
 
 Alice and Bob exchange messages over a network that Eve controls. Two kinds of
 adversary matter throughout:
@@ -41,7 +325,7 @@ adversary matter throughout:
 Eve is always assumed to know the protocol and every algorithm in it. Only keys
 are secret (Kerckhoffs' principle, KL §1.2).
 
-### 1.2 What a security definition is
+### 2.2 What a security definition is
 
 KL §1.4 requires three things: a precise definition, a clearly stated assumption,
 and a proof. A definition is an **experiment** (a game between a challenger and an
@@ -69,7 +353,7 @@ $$
 \Pr[b' = b] = \tfrac12 + \tfrac12\Bigl(\Pr[b' = 1 \mid b = 1] - \Pr[b' = 1 \mid b = 0]\Bigr).
 $$
 
-### 1.3 Proofs by reduction
+### 2.3 Proofs by reduction
 
 Nothing here is proved secure unconditionally. A proof by reduction (KL §3.3.2)
 takes any adversary $\mathcal{A}$ against the scheme and builds an adversary
@@ -84,7 +368,7 @@ subroutine. Two things must be checked every time:
 
 The conclusion always reads: if the problem is hard, the scheme is secure (G10).
 
-### 1.4 What "primitive" means
+### 2.4 What "primitive" means
 
 KL uses "primitive" for a low-level building block with its own security
 definition: pseudorandom generators, pseudorandom functions and permutations
@@ -95,9 +379,9 @@ builds the constructions itself.
 
 ---
 
-## 2. Stage 1a: encryption and what CPA security leaves out
+## 3. Stage 1a: encryption and what CPA security leaves out
 
-### 2.1 Block ciphers
+### 3.1 Block ciphers
 
 A keyed function $F : \{0,1\}^n \times \{0,1\}^\ell \to \{0,1\}^\ell$ is written
 $F_k(x)$. It is a **keyed permutation** if every $F_k$ is a bijection and both
@@ -118,7 +402,7 @@ A **block cipher** is a practical keyed permutation that is assumed to be a
 strong PRP. We use AES with a 256-bit key and block length $\ell = 128$ bits
 (KL §7.2.5). The guarantee holds only while $k$ is uniform and hidden.
 
-### 2.2 Private-key encryption and CPA security
+### 3.2 Private-key encryption and CPA security
 
 A private-key encryption scheme is $\Pi = (\mathsf{Gen}, \mathsf{Enc}, \mathsf{Dec})$
 with $\mathsf{Dec}_k(\mathsf{Enc}_k(m)) = m$.
@@ -145,7 +429,7 @@ Two consequences:
 - The adversary in this game **only reads**. It never hands a ciphertext to
   anyone. The definition is silent about an adversary who modifies ciphertexts.
 
-### 2.3 CBC mode
+### 3.3 CBC mode
 
 A block cipher encrypts one block. A **mode of operation** extends it to long
 messages (KL §3.6.3).
@@ -180,7 +464,7 @@ Two conditions sit inside that theorem:
   ($1 \le b \le 16$), append the byte $b$ repeated $b$ times. A message already on
   a boundary gets a full block of padding (KL §5.1.1).
 
-### 2.4 Attack: flipping bits through the IV
+### 3.4 Attack: flipping bits through the IV
 
 CBC is **malleable**: Eve can change a ciphertext so that the plaintext changes
 in a way she controls, without knowing the key.
@@ -218,7 +502,7 @@ can be changed with no collateral damage.
 ciphertext for decryption. The theorem is true and the attack works, because the
 attack is outside the definition.
 
-### 2.5 CCA security
+### 3.5 CCA security
 
 The definition that does cover a ciphertext-modifying adversary:
 
@@ -229,12 +513,12 @@ that it may not query the challenge ciphertext $c$ itself. $\Pi$ is
 **CCA-secure** iff every PPT $\mathcal{A}$ wins with probability at most
 $\tfrac12 + \mathsf{negl}(n)$.
 
-**CBC mode is not CCA-secure.** The attack of §2.4, written as a CCA adversary:
+**CBC mode is not CCA-secure.** The attack of §3.4, written as a CCA adversary:
 
 1. Output $m_0 := 0^\ell$ and $m_1 := 1^\ell$ (one block each).
 2. Receive the challenge $c = (IV, c_1)$.
 3. Let $\delta := 0^{\ell-1}1$. Query $\mathsf{Dec}_k(IV \oplus \delta,\ c_1)$. This is allowed because it differs from $c$.
-4. The answer is $m_b \oplus \delta$ by §2.4. Output $b' := 0$ if the answer is $0^{\ell-1}1$, and $b' := 1$ otherwise.
+4. The answer is $m_b \oplus \delta$ by §3.4. Output $b' := 0$ if the answer is $0^{\ell-1}1$, and $b' := 1$ otherwise.
 
 $$
 \Pr\bigl[\mathsf{PrivK}^{\mathsf{cca}}_{\mathcal{A},\Pi}(n) = 1\bigr] = 1.
@@ -250,11 +534,11 @@ not process, or react differently to, ciphertexts that Eve made.
 
 ---
 
-## 3. Stage 1b: message authentication and authenticated encryption
+## 4. Stage 1b: message authentication and authenticated encryption
 
 Encryption gives secrecy. It gives no integrity. Integrity needs its own tool.
 
-### 3.1 Message authentication codes
+### 4.1 Message authentication codes
 
 A MAC is $\Pi = (\mathsf{Gen}, \mathsf{Mac}, \mathsf{Vrfy})$: $t \leftarrow \mathsf{Mac}_k(m)$
 produces a **tag**, and $\mathsf{Vrfy}_k(m, t) \in \{0,1\}$ checks it, with
@@ -285,13 +569,13 @@ that is secure is also strongly secure.
 
 **What the definition does not cover: replay.** Verification is stateless. A pair
 $(m, t)$ that verified once verifies forever. KL says this directly in §4.2:
-replay must be handled above the MAC. This is Chapter 4 here.
+replay must be handled above the MAC. This is Chapter 5 here.
 
 **Timing.** Tags must be compared in constant time. A comparison that stops at
 the first wrong byte leaks how many leading bytes were right, and an attacker can
 then find a valid tag byte by byte (KL §4.2).
 
-### 3.2 HMAC
+### 4.2 HMAC
 
 A hash function maps long inputs to short digests. It is **collision resistant**
 if no PPT adversary can find $x \ne x'$ with $H(x) = H(x')$ except with
@@ -313,7 +597,7 @@ hides the inner digest, which removes the length extension. HMAC is a secure MAC
 under assumptions on the compression function of $H$. It is deterministic with
 canonical verification, so it is strongly secure.
 
-### 3.3 Authenticated encryption
+### 4.3 Authenticated encryption
 
 **Unforgeable encryption (KL §5.2, Def. 5.2).** In
 $\mathsf{Enc\text{-}Forge}_{\mathcal{A},\Pi}(n)$, $\mathcal{A}$ has an encryption
@@ -324,7 +608,7 @@ wins with negligible probability.
 **Definition 5.3 (KL).** A private-key encryption scheme is an **authenticated
 encryption (AE) scheme** iff it is CCA-secure and unforgeable.
 
-### 3.4 Three ways to combine, one that works
+### 4.4 Three ways to combine, one that works
 
 Let $\Pi_E$ be CPA-secure and $\Pi_M$ a strongly secure MAC, with **independent**
 keys $k_E, k_M$ (KL §5.3.1).
@@ -377,7 +661,7 @@ Unforgeability follows from the first bullet alone.
    that, used with the same key, send the message in the clear. Different
    primitives always get independent keys.
 2. **The tag covers everything the receiver will act on.** In CBC that includes
-   the IV. A tag over $c_1, \dots, c_t$ alone would leave the attack of §2.4 intact.
+   the IV. A tag over $c_1, \dots, c_t$ alone would leave the attack of §3.4 intact.
 3. **Verify before decrypting.** Then padding is only ever checked on ciphertexts
    the sender produced, and the padding oracle is gone.
 
@@ -394,7 +678,7 @@ Stage 1c uses this for the header.
 
 ---
 
-## 4. Stage 1c: sessions
+## 5. Stage 1c: sessions
 
 Authenticated encryption protects each message on its own. A conversation is a
 sequence of messages, and the AE definition says nothing about sequences.
@@ -428,12 +712,12 @@ common alternative for reflection: independent keys for the two directions.
 
 ---
 
-## 5. Stage 2: key exchange
+## 6. Stage 2: key exchange
 
 Everything so far assumed Alice and Bob already share a uniform secret key.
 Key exchange removes that assumption.
 
-### 5.1 Cyclic groups and the Diffie-Hellman problems
+### 6.1 Cyclic groups and the Diffie-Hellman problems
 
 A finite group $\mathbb{G}$ of order $q$ is **cyclic** if some $g$ (a
 **generator**) satisfies $\mathbb{G} = \{g^0, g^1, \dots, g^{q-1}\}$ (J16). If
@@ -469,7 +753,7 @@ DDH is **false** in all of $\mathbb{Z}_p^*$, where the parity of an exponent
 leaks. It is assumed in prime-order subgroups and in suitable elliptic-curve
 groups (KL §9.3.3, §9.3.4).
 
-### 5.2 Security against an eavesdropper
+### 6.2 Security against an eavesdropper
 
 **The experiment $\mathsf{KE}^{\mathsf{eav}}_{\mathcal{A},\Pi}(n)$ (KL §11.3, Def. 11.1):**
 
@@ -489,7 +773,7 @@ The requirement is strong in one way: the key must look *uniform* given the
 transcript, not merely be hard to compute. It is weak in another: $\mathcal{A}$
 sees $\tau$ and sends nothing. The adversary is passive by definition.
 
-### 5.3 The Diffie-Hellman protocol
+### 6.3 The Diffie-Hellman protocol
 
 **Construction 11.2 (KL).**
 
@@ -534,7 +818,7 @@ $$
 \end{aligned}
 $$
 
-### 5.4 Elliptic-curve groups and X25519
+### 6.4 Elliptic-curve groups and X25519
 
 The project uses an elliptic-curve group (KL §9.3.4). An elliptic curve over
 $\mathbb{F}_p$ is the set of solutions of $y^2 = x^3 + ax + b \bmod p$ together
@@ -565,7 +849,7 @@ far faster. For 128-bit security (KL §10.4, M7):
 curve's order is not prime; the function works in its large prime-order
 subgroup. Shares and the shared value are 32 bytes.
 
-### 5.5 From a group element to keys
+### 6.5 From a group element to keys
 
 Theorem 11.3 says $g^{xy}$ looks like a uniform **group element**. Encryption and
 MAC keys must be uniform **bit strings**. KL §11.3 says to apply a
@@ -585,7 +869,7 @@ and splits them into $k_E$ and $k_M$. That also delivers the independent keys
 Theorem 5.7 needs. The two shares go in as salt, which ties the keys to this
 particular handshake.
 
-### 5.6 Attack: man in the middle
+### 6.6 Attack: man in the middle
 
 **Setting.** Eve is active and sits between Alice and Bob.
 
@@ -635,9 +919,9 @@ supplies that information.
 
 ---
 
-## 6. Stage 3: signatures and authenticated key exchange
+## 7. Stage 3: signatures and authenticated key exchange
 
-### 6.1 Digital signatures
+### 7.1 Digital signatures
 
 **Definition 13.1 (KL).** A signature scheme is three PPT algorithms
 $\Pi = (\mathsf{Gen}, \mathsf{Sign}, \mathsf{Vrfy})$:
@@ -676,9 +960,9 @@ The last row is why stage 3 uses signatures. A MAC would need the shared key the
 handshake is trying to create.
 
 "Signing is encryption with the private key" is wrong. It describes only plain
-RSA, which is insecure, as §6.3 shows.
+RSA, which is insecure, as §7.3 shows.
 
-### 6.2 RSA
+### 7.2 RSA
 
 $\mathsf{GenRSA}(1^n)$ outputs $(N, e, d)$ with $N = pq$ for $n$-bit primes
 $p, q$, $\gcd(e, \phi(N)) = 1$, and $ed = 1 \bmod \phi(N)$ (K5). Then
@@ -692,7 +976,7 @@ negligible probability.
 The assumption is about a **uniform** $y$. It says nothing when the adversary
 gets to influence $y$.
 
-### 6.3 Plain RSA signatures and two forgeries
+### 7.3 Plain RSA signatures and two forgeries
 
 **Plain RSA signatures (KL §13.4.1).** $pk = (N, e)$, $sk = (N, d)$.
 $\mathsf{Sign}_{sk}(m) := [m^d \bmod N]$. $\mathsf{Vrfy}_{pk}(m, \sigma) = 1$ iff
@@ -728,7 +1012,7 @@ negligible probability over the choice of $m_1$.
 
 Both attacks exploit the algebraic structure of $x \mapsto x^d$.
 
-### 6.4 RSA-FDH and RSA-PSS
+### 7.4 RSA-FDH and RSA-PSS
 
 **Construction 13.6 (KL), RSA-FDH.** Let $H : \{0,1\}^* \to \mathbb{Z}_N^*$ be a
 hash function.
@@ -778,13 +1062,13 @@ $\mathbb{Z}_N^*$, then apply $f_d$.
 
 Schnorr-family signatures (ECDSA, Ed25519) are deliberately not used.
 
-### 6.5 Authenticating the key exchange
+### 7.5 Authenticating the key exchange
 
 **Protocol.** Alice and Bob hold long-term signing keys and each holds the
 other's authentic public key. They run Diffie-Hellman, and each signs the
 transcript: a role label, both shares, and both parties' identities.
 
-**Why the attack of §5.6 now fails.** Let $A, B$ be the honest shares. Suppose Eve
+**Why the attack of §6.6 now fails.** Let $A, B$ be the honest shares. Suppose Eve
 replaces Bob's share, so Alice sees $\tilde B \ne B$. Alice accepts only if she
 receives a valid signature under $pk_B$ on the message
 
@@ -814,15 +1098,15 @@ against active adversaries and remarks that one would be complicated (§11.3). T
 The same pattern, Diffie-Hellman with a signature over the handshake, is the
 idea behind the TLS handshake that KL describes in §13.7.
 
-### 6.6 Authentic public keys by fingerprint
+### 7.6 Authentic public keys by fingerprint
 
 Signatures move the problem: Alice must hold Bob's *authentic* public key. If Eve
 can substitute her own public key, she signs her own shares and the attack of
-§5.6 returns.
+§6.6 returns.
 
 The scalable answer is certificates (KL §13.6), which the project leaves out.
 Instead, each user compares a short **fingerprint** of the peer's key over a
-channel Eve does not control. This is the advance information that §5.6 said
+channel Eve does not control. This is the advance information that §6.6 said
 any defence against a man in the middle must have.
 
 **Fingerprinting (KL §6.6.1).** The fingerprint is $H(pk)$ for a
@@ -847,7 +1131,7 @@ every other parameter in the project.
 
 ---
 
-## 7. Summary: which result backs which stage
+## 8. Summary: which result backs which stage
 
 | Stage | Construction | Definition met | Result (KL) | What it leaves open |
 |---|---|---|---|---|
@@ -869,7 +1153,7 @@ Assumptions the final protocol rests on:
 
 ---
 
-## 8. Appendix: rules
+## 9. Appendix: rules
 
 Only the rules cited above. Labels match the course reference files A to M.
 
@@ -1002,15 +1286,15 @@ $$
 
 | Label | Game | Stated in |
 |---|---|---|
-| H4 | CPA security | §2.2 |
-| H6 | CCA security | §2.5 |
-| H9, H10 | PRP, strong PRP | §2.1 |
-| H11, H12 | MAC unforgeability, strong unforgeability | §3.1 |
-| H13, H14 | unforgeable encryption, authenticated encryption | §3.3 |
-| H15, H16 | collision resistance, second-preimage resistance | §3.2, §6.6 |
-| H20 | signature unforgeability | §6.1 |
-| H22 | key exchange against an eavesdropper | §5.2 |
-| H23, H24 | CDH, DDH | §5.1 |
+| H4 | CPA security | §3.2 |
+| H6 | CCA security | §3.5 |
+| H9, H10 | PRP, strong PRP | §3.1 |
+| H11, H12 | MAC unforgeability, strong unforgeability | §4.1 |
+| H13, H14 | unforgeable encryption, authenticated encryption | §4.3 |
+| H15, H16 | collision resistance, second-preimage resistance | §4.2, §7.6 |
+| H20 | signature unforgeability | §7.1 |
+| H22 | key exchange against an eavesdropper | §6.2 |
+| H23, H24 | CDH, DDH | §6.1 |
 
 ### J. Groups
 
