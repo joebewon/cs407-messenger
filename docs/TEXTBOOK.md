@@ -72,7 +72,7 @@ Their bytes pass through hardware and software that belong to other people, and
 which of those people are present on a given day is not something Alice or Bob
 can check.
 
-Eve is one of them. She is a cryptanalyst, and a very good one. She has read the
+Eve is one of them. She is a malicious cryptanalyst, and a very good one. She has read the
 service's manual, every standard the network uses, and every line of the code
 that Alice's and Bob's machines run, all of which is public. She is patient and
 methodical, and her resources are large but finite: she can run any computation a
