@@ -185,7 +185,9 @@ and is rejected. Eve can still cut the line, but she cannot do it unnoticed.
 **Eve:** tamper, replay, reflect and reorder are all rejected.
 
 **What is still wrong:** the two parties needed a shared secret before they ever
-spoke.
+spoke, and that secret sits in a file for as long as it is used. Eve can record
+the traffic now and steal `keys/psk.bin` later (a lost laptop, a leaked backup):
+the stolen key opens every frame she ever recorded.
 
 ---
 
@@ -237,6 +239,11 @@ expected next, or not exactly its stated length. After the handshake, a frame
 whose type byte is not DATA is rejected like any other bad frame.
 
 **Eve, passive:** sees `A` and `B` and cannot compute `Z`.
+
+**Eve, record now, steal later:** fails. `a` and `b` are ephemeral: each is a
+local value of one handshake, dropped when it returns and never written to any
+file. Nothing Eve can steal afterwards gives her `Z`, so a recorded session stays
+closed (forward secrecy).
 
 **Eve, mitm:** she answers Alice's HELLO with her own share and sends her own
 HELLO to Bob. She ends up with one key pair shared with Alice and another shared
@@ -303,11 +310,36 @@ the pinned one. Abort.
 
 ---
 
+## Eve's recordings (record now, steal later)
+
+Not part of the protocol: the file `messenger eve --record PATH` writes, and
+`messenger eve-decrypt --log PATH` reads. JSON lines, UTF-8. The first line names
+the stage, then one line per frame body Eve received, in the order she received
+it, without the 4-byte length prefix:
+
+```
+{"stage": "1c"}
+{"dir": "a2b", "body": "00000000000000000075f3..."}
+{"dir": "b2a", "body": "0100000000000000003c19..."}
+```
+
+`dir` is `a2b` (Alice to Bob) or `b2a` (Bob to Alice); `body` is hex. Recording
+only watches: what Eve forwards is decided by her mode alone.
+
+- Stages 1a to 1c: with a stolen `keys/psk.bin`, every recorded frame opens
+  (tag checked with `k_M`, then decrypted with `k_E`).
+- Stages 2 and 3: nothing opens. The session keys came from ephemeral X25519
+  secrets that no file holds; stage 3's RSA keys only sign.
+
+---
+
 ## What the final protocol does not hide or prevent
 
 - Message lengths (to the nearest 16 bytes), timing, and who talks to whom.
 - Eve dropping frames or cutting the connection. This is detected, not prevented.
-- Compromise of an endpoint or of a long-term signing key.
+- Compromise of an endpoint or of a long-term signing key. A signing key stolen
+  later does not open recorded sessions (it never encrypted anything and is not an
+  input to `Z`), but it lets the thief impersonate its owner from then on.
 - A wrong fingerprint accepted by a careless user. The whole of stage 3 rests on
   that one out-of-band comparison.
 

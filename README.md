@@ -172,6 +172,27 @@ uv run messenger eve   --stage 1c --mode drop --drop 2
 uv run messenger alice --stage 1c --connect 127.0.0.1:9001
 ```
 
+Beat 5, record now, steal later. Eve records the session; it all looks opaque.
+Alice types `pay bob 100 usd`, Bob types `hello alice`. Eve prints
+`recording every frame to recordings/1c.jsonl` (`--record` works with any mode
+and only watches: it never changes what is forwarded).
+
+```sh
+uv run messenger bob   --stage 1c
+uv run messenger eve   --stage 1c --mode passive --record recordings/1c.jsonl
+uv run messenger alice --stage 1c --connect 127.0.0.1:9001
+```
+
+Later Eve steals Alice's laptop (or a backup) and with it `keys/psk.bin`. One
+command opens every recorded frame: `[alice -> bob] EVE DECRYPTED seq 0:
+'pay bob 100 usd'`, `[bob -> alice] EVE DECRYPTED seq 0: 'hello alice'`, then
+`decrypted 2 of 2 recorded frames with the stolen key`. The same key would open
+every session ever run with it.
+
+```sh
+uv run messenger eve-decrypt --log recordings/1c.jsonl --psk keys/psk.bin
+```
+
 ## Stage 2 (X25519 key exchange)
 
 No key files. Alice types `pay bob 100 usd`, Bob types `hello alice`.
@@ -193,6 +214,24 @@ warning on either side, and executes it (`bob: ledger: eve 900 usd`).
 uv run messenger bob   --stage 2
 uv run messenger eve   --stage 2 --mode mitm --replace bob eve --replace 100 900
 uv run messenger alice --stage 2 --connect 127.0.0.1:9001
+```
+
+Beat 3, record now, steal later, fails. Record a session as in stage 1c beat 5:
+
+```sh
+uv run messenger bob   --stage 2
+uv run messenger eve   --stage 2 --mode passive --record recordings/2.jsonl
+uv run messenger alice --stage 2 --connect 127.0.0.1:9001
+```
+
+Then try the stolen laptop again. Eve prints the two shares she recorded, then
+`recorded 2 encrypted DATA frames; no stored key opens them`: the session keys
+came from `Z = X25519(a, B)`, and the ephemeral secrets `a` and `b` were dropped
+when the handshake ended and never written to any file. `keys/psk.bin` plays no
+part in stage 2. Exit status 1.
+
+```sh
+uv run messenger eve-decrypt --log recordings/2.jsonl --psk keys/psk.bin
 ```
 
 ## Stage 3 (signed handshake, pinned fingerprints)
@@ -237,6 +276,26 @@ uv run messenger bob   --stage 3 --identity keys/bob.pem --peer-fingerprint "FP_
 uv run messenger eve   --stage 3 --mode mitm --identity keys/eve.pem
 uv run messenger alice --stage 3 --identity keys/alice.pem --peer-fingerprint "FP_BOB" --connect 127.0.0.1:9001
 ```
+
+Beat 4, record now, steal later, fails even with Alice's long-term key. Record a
+session:
+
+```sh
+uv run messenger bob   --stage 3 --identity keys/bob.pem --peer-fingerprint "FP_ALICE"
+uv run messenger eve   --stage 3 --mode passive --record recordings/3.jsonl
+uv run messenger alice --stage 3 --identity keys/alice.pem --peer-fingerprint "FP_BOB" --connect 127.0.0.1:9001
+```
+
+Now Eve steals `keys/alice.pem`, the only secret on Alice's disk. Eve recognises
+it as `alice's key, as recorded in the handshake`, and explains why it does not
+help: it is an RSA-PSS signing key that only signed the transcript, encrypted
+nothing and is not an input to `Z`. It would let Eve impersonate Alice in a
+future handshake, but it does not read this past one. Exit status 1.
+
+```sh
+uv run messenger eve-decrypt --log recordings/3.jsonl --identity keys/alice.pem
+```
+
 ## Real interception (network namespaces)
 
 The sections above put Alice on Eve's port by hand. This one is the real attack:

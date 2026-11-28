@@ -11,6 +11,9 @@ show the same attack failing.
 
 Eve only ever touches bytes on the wire. She never reads Alice's or Bob's memory,
 keys, or files. Every attack in the demo is one a real network adversary could run.
+The one deliberate exception is the "record now, steal later" beat, which models
+a later endpoint compromise: Eve records traffic off the wire as usual, and only
+afterwards is handed a key file stolen from Alice's disk.
 
 ## Stack
 
@@ -50,6 +53,9 @@ each stage. Eve also takes `--mode`:
 - `passive`: forward everything, print what she sees.
 - `tamper`: rewrite or replay frames in transit.
 - `mitm`: terminate both connections and run her own handshake with each side.
+
+With `--record PATH`, any mode also logs every frame Eve sees, for
+`messenger eve-decrypt` to attack later with a stolen key file.
 
 ## How Eve gets on the path
 
@@ -101,6 +107,7 @@ localhost mode and nothing about the cryptography changes.
 | 1a | AES-CBC, pre-shared key | passive, then tamper | Cannot read, but flips IV bits to change a message | CPA security says nothing about integrity |
 | 1b | Encrypt-then-MAC (HMAC-SHA256) | tamper, then replay and reflect | Tampering rejected; a replayed or reflected frame is accepted | MACs, authenticated encryption |
 | 1c | Sequence number and direction byte under the MAC | replay, reflect | Rejected | Secure sessions; limits of the AE definition |
+| 1c → 2 | "Record now, steal later" | record 1c traffic, later steal `keys/psk.bin`; then the same against 2 and 3 (stealing `keys/alice.pem` at 3) | At 1c every recorded message decrypts; at 2 and 3 nothing does, since the session keys came from ephemeral X25519 secrets that no file holds | Forward secrecy (KL §13.7); key distribution (KL Ch. 11) |
 | 2 | X25519 key exchange, then the 1c channel | passive, then mitm | Passive Eve learns nothing; active Eve reads and rewrites everything | Diffie-Hellman, eavesdropper-only security |
 | 3 | DH handshake signed with RSA-PSS, pinned key fingerprints | mitm | Handshake aborts on a bad signature | Signatures, authentic public keys |
 

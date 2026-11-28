@@ -1,4 +1,4 @@
-"""Command line: ``messenger bob|alice|eve|keygen``."""
+"""Command line: ``messenger bob|alice|eve|eve-decrypt|spoof|keygen|fingerprint``."""
 
 import argparse
 import os
@@ -8,7 +8,7 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 
-from finalproject_messenger import arp, attacks, eve, transparent
+from finalproject_messenger import arp, attacks, eve, recording, transparent
 from finalproject_messenger.channel import PSK_STAGES, STAGES, Channel, make_channel
 from finalproject_messenger.crypto import (
     Keys,
@@ -120,9 +120,13 @@ def run_alice(args: argparse.Namespace) -> None:
         run_session(conn, channel, sys.stdin, say, peer_name="bob")
 
 
-def run_eve(args: argparse.Namespace) -> None:
+def eve_console(args: argparse.Namespace) -> eve.Console:
     color = sys.stdout.isatty() and not args.no_color and not os.environ.get("NO_COLOR")
-    console = eve.Console(say, color)
+    return eve.Console(say, color)
+
+
+def run_eve(args: argparse.Namespace) -> None:
+    console = eve_console(args)
     identity = None
     if args.identity is not None:  # Eve's own key: never Alice's or Bob's
         identity = read_identity(args.identity, "--identity", "eve")
@@ -137,6 +141,9 @@ def run_eve(args: argparse.Namespace) -> None:
         drop=args.drop,
         identity=identity,
     )
+    if args.record is not None:  # passive: the attack still decides what is sent
+        attack = recording.Recorder(attack, args.record, args.stage)
+        console.info(f"recording every frame to {args.record}")
     transparent_mode = args.upstream == "original"
     resolve_upstream = transparent.original_dst if transparent_mode else None
     upstream = None if transparent_mode else args.upstream
@@ -147,6 +154,20 @@ def run_eve(args: argparse.Namespace) -> None:
             f"{show(args.listen)}, upstream {upstream_label}"
         )
         eve.run_proxy(listener, upstream, attack, console, resolve_upstream)
+
+
+def run_eve_decrypt(args: argparse.Namespace) -> None:
+    """Later, with a stolen key file: try to read what Eve recorded."""
+    console = eve_console(args)
+    stage, frames = recording.read_log(args.log)
+    console.info(f"read {len(frames)} frames recorded at stage {stage} from {args.log}")
+    psk = None if args.psk is None else load_psk(args.psk)  # stolen, any stage
+    identity = None
+    if args.identity is not None:
+        identity = read_identity(args.identity, "--identity", "alice")
+    code = recording.steal(stage, frames, console, psk=psk, identity=identity)
+    if code != 0:
+        sys.exit(code)
 
 
 def run_spoof(args: argparse.Namespace) -> None:
@@ -250,8 +271,29 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="stage 3 mitm: Eve's OWN signing key, to substitute for theirs",
     )
+    eve_parser.add_argument(
+        "--record",
+        type=Path,
+        metavar="PATH",
+        help="also write every frame seen to PATH (JSON lines), for later",
+    )
     eve_parser.add_argument("--no-color", action="store_true")
     eve_parser.set_defaults(run=run_eve)
+
+    steal = roles.add_parser(
+        "eve-decrypt", help="later: decrypt a recording with a stolen key file"
+    )
+    steal.add_argument(
+        "--log", type=Path, required=True, help="a recording from eve --record"
+    )
+    steal.add_argument(
+        "--psk", type=Path, help="a stolen copy of the pre-shared key file"
+    )
+    steal.add_argument(
+        "--identity", type=Path, help="a stolen stage 3 signing key (PEM)"
+    )
+    steal.add_argument("--no-color", action="store_true")
+    steal.set_defaults(run=run_eve_decrypt)
 
     spoof = roles.add_parser(
         "spoof", help="ARP-spoof two targets so Eve is on the path"

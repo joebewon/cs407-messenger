@@ -11,3 +11,6 @@ wheels/
 
 # Key material (never commit)
 keys/
+
+# Eve's recordings (messenger eve --record)
+recordings/
