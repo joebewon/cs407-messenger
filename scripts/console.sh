@@ -2,12 +2,19 @@
 #
 # console.sh — the CONTROL pane of ./start (the `cs407>` prompt).
 #
-#   scripts/console.sh repl    --user NAME --repo DIR   run the prompt
-#   scripts/console.sh cleanup --user NAME --repo DIR   remove a previous run
+#   scripts/console.sh repl     --user NAME --repo DIR --log FILE   run the prompt
+#   scripts/console.sh cleanup  --user NAME --repo DIR              remove a previous run
+#   scripts/console.sh relayout                                     re-apply pane sizes
 #
 # ./start runs this as root inside its own root tmux server (socket "cs407").
 # Every pane of that server is root, so nothing here ever asks for a password;
 # Alice, Bob, Eve and keygen still run as NAME, the student who ran ./start.
+#
+# The window: CONTROL (this prompt, 3/4 width) and LOG (1/4) on top, 2/3 of the
+# height; while a stage runs, ALICE | EVE | BOB below, 1/3 of the height. The
+# prompt shows only errors and, once a stage is up, its one-line status and the
+# wire diagram (scripts/wire/<stage>.txt). Progress of launch and teardown goes
+# to FILE, which the LOG pane follows with tail -F.
 #
 # The stage logic itself (commands, start order, keys, fingerprints, stage-0
 # interception order) is shared with ./setup in scripts/demo_lib.sh.
@@ -25,11 +32,12 @@ SETUP_SOCKET=cs407-root # ./setup's root server (stage 0), cleaned up too
 
 MODE=${1:-}
 shift || true
-DEMO_USER="" REPO_DIR=""
+DEMO_USER="" REPO_DIR="" LOG_FILE=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
     --user) DEMO_USER=${2:-}; shift 2 ;;
     --repo) REPO_DIR=${2:-}; shift 2 ;;
+    --log) LOG_FILE=${2:-}; shift 2 ;;
     *) echo "console.sh: unknown argument '$1'" >&2; exit 2 ;;
     esac
 done
@@ -39,32 +47,83 @@ SCRIPTS_DIR="$REPO_DIR/scripts"
 MESSENGER="$REPO_DIR/.venv/bin/messenger"
 
 # Panes of the demo window. CONTROL_PANE is this pane (tmux sets TMUX_PANE).
+# ./start tags it and the LOG pane with the pane option @role (control, log);
+# build_layout tags ALICE, EVE and BOB (alice, eve, bob).
 CONTROL_PANE=${TMUX_PANE:-}
-CURRENT=""              # "1c, replay" while a stage is up
+CUR_STAGE="" CUR_BEAT=""  # set from `stage` until `end`, even if the launch failed
+CUR_FAILED=""             # 1 if that launch failed
 
 # Python's first start can be slow on WSL2; give each process ~20 s to listen.
 LISTEN_TRIES=200
 
 # ---------------------------------------------------------------------------
 # Output and the hooks demo_lib.sh needs.
+# say/err: the CONTROL pane. log/note: the LOG pane (its file), or stdout when
+# there is no log file (cleanup, run by ./start in the student's terminal).
 # ---------------------------------------------------------------------------
 say() { printf '%s\n' "$*"; }
-note() { printf '  %s\n' "$*"; }
 err() { printf 'error: %s\n' "$*"; }
-die() { err "$*"; exit 1; }   # only ever reached inside a launch subshell
+log() {
+    if [[ -n $LOG_FILE ]]; then printf '%s\n' "$*" >>"$LOG_FILE"; else printf '%s\n' "$*"; fi
+}
+note() { log "  $*"; }
+# Only ever reached inside a launch subshell: log the error, and keep it for
+# the one-line report at the prompt.
+LAST_ERROR=""
+die() {
+    log "error: $*"
+    [[ -n $LAST_ERROR ]] && printf '%s\n' "$*" >"$LAST_ERROR"
+    exit 1
+}
 
 tm() { tmux -L "$SOCKET" "$@"; }
 
-# Make the three stage panes BELOW the control pane, left to right ALICE, EVE,
-# BOB, equal widths. Each starts as a blank placeholder that pane_run replaces.
+# The pane id with @role ROLE in the demo window ("" if none).
+pane_by_role() {
+    tm list-panes -t "$SESSION:demo" -F '#{pane_id} #{@role}' 2>/dev/null \
+        | awk -v r="$1" '$2 == r { print $1; exit }'
+}
+
+# Pane sizes: the top row (CONTROL | LOG) 2/3 of the height, LOG 1/4 of the
+# width; the bottom row (ALICE | EVE | BOB, equal widths) 1/3 of the height.
+# Each pane has a title line on top, counted in its row. ./start also runs this
+# on every window resize (tmux would otherwise give all the change to one pane).
+relayout() {
+    local w h lp alice eve each
+    read -r w h < <(tm display-message -p -t "$SESSION:demo" '#{window_width} #{window_height}' 2>/dev/null) || return 0
+    [[ -n $w && -n $h ]] || return 0
+    lp=$(pane_by_role log)
+    alice=$(pane_by_role alice)
+    eve=$(pane_by_role eve)
+    if [[ -n $alice ]]; then
+        tm resize-pane -t "$alice" -y $(((h + 1) / 3 - 1)) 2>/dev/null
+    fi
+    if [[ -n $lp ]]; then
+        tm resize-pane -t "$lp" -x $((w - 3 * w / 4 - 1)) 2>/dev/null
+    fi
+    if [[ -n $alice && -n $eve ]]; then
+        each=$(((w - 2) / 3))
+        tm resize-pane -t "$alice" -x "$each" 2>/dev/null
+        tm resize-pane -t "$eve" -x "$each" 2>/dev/null
+    fi
+    return 0
+}
+
+# Make the three stage panes in a row BELOW the control and log panes (-f: the
+# full window width), left to right ALICE, EVE, BOB, then size them (relayout).
+# Each starts as a blank placeholder that pane_run replaces.
 build_layout() {
     local title=$1 hold="exec sleep infinity"
-    ALICE_PANE=$(tm split-window -v -d -l 70% -t "$CONTROL_PANE" -c "$REPO_DIR" -P -F '#{pane_id}' "$hold")
+    ALICE_PANE=$(tm split-window -v -f -d -l 33% -t "$CONTROL_PANE" -c "$REPO_DIR" -P -F '#{pane_id}' "$hold")
     EVE_PANE=$(tm split-window -h -d -l 67% -t "$ALICE_PANE" -c "$REPO_DIR" -P -F '#{pane_id}' "$hold")
     BOB_PANE=$(tm split-window -h -d -l 50% -t "$EVE_PANE" -c "$REPO_DIR" -P -F '#{pane_id}' "$hold")
     tm set-option -p -t "$ALICE_PANE" @title "ALICE"
     tm set-option -p -t "$EVE_PANE" @title "EVE — $title"
     tm set-option -p -t "$BOB_PANE" @title "BOB"
+    tm set-option -p -t "$ALICE_PANE" @role alice
+    tm set-option -p -t "$EVE_PANE" @role eve
+    tm set-option -p -t "$BOB_PANE" @role bob
+    relayout
 }
 
 # Replace a pane's placeholder with `clear; CMD`, then hold the pane open so
@@ -116,13 +175,30 @@ reap() {
     sleep 0.2
 }
 
-# Process ids of every pane of a tmux server (except the control pane) and
-# their descendants.   server_pids TMUX_ARGS...
+# Process ids of every pane of a tmux server and their descendants; from the
+# prompt (CONTROL_PANE set), except the control and log panes.
+#   server_pids TMUX_ARGS...
 server_pids() {
     local roots
-    roots=$("$@" list-panes -a -F '#{pane_id} #{pane_pid}' 2>/dev/null \
-        | awk -v c="$CONTROL_PANE" '$1 != c { print $2 }')
+    roots=$("$@" list-panes -a -F '#{pane_pid} #{@role}' 2>/dev/null \
+        | awk -v keep="${CONTROL_PANE:+console}" \
+            '!(keep != "" && ($2 == "control" || $2 == "log")) { print $1 }')
     [[ -n $roots ]] && descendants "$roots"
+}
+
+# The panes of the running stage: every pane of the session except the
+# control and log panes (so also the hidden plumbing window's).
+stage_panes() {
+    tm list-panes -s -t "$SESSION" -F '#{pane_id} #{@role}' 2>/dev/null \
+        | awk -v c="$CONTROL_PANE" '$1 != c && $2 != "control" && $2 != "log" { print $1 }'
+}
+
+# True if any stage is up: one was started and not ended, or its panes, its
+# plumbing window or the stage-0 namespaces are still there.
+stage_running() {
+    [[ -n $CUR_STAGE ]] && return 0
+    [[ -n $(stage_panes) ]] && return 0
+    stage0_net_up
 }
 
 # Stop the stage-0 ARP spoofer first, if it runs, and give it ~2 s to re-ARP
@@ -131,7 +207,7 @@ server_pids() {
 stop_spoofer() {
     local line
     "$@" list-windows -t "$SESSION" -F '#{window_name}' 2>/dev/null | grep -qx plumbing || return 0
-    say "stopping the ARP spoofer (it re-ARPs both sides so the caches heal; ~2 s)"
+    log "stopping the ARP spoofer (it re-ARPs both sides so the caches heal; ~2 s)"
     "$@" send-keys -t "$SESSION:plumbing" C-c 2>/dev/null
     sleep 2
     line=$("$@" capture-pane -p -S -50 -t "$SESSION:plumbing" 2>/dev/null | grep -m1 'restored:')
@@ -144,13 +220,14 @@ stop_spoofer() {
 # Order (as in ./setup): spoofer Ctrl-C and wait, then Alice/Bob/Eve, then
 # Eve's iptables rules, then the namespaces and bridge.
 # ---------------------------------------------------------------------------
+# Progress goes to the LOG pane; the prompt only says "nothing is running.".
 end_stage() {
     local quiet=${1:-} did=0 panes pids p
     stop_spoofer tm
 
-    mapfile -t panes < <(tm list-panes -s -t "$SESSION" -F '#{pane_id}' 2>/dev/null | grep -vx -- "$CONTROL_PANE")
+    mapfile -t panes < <(stage_panes)
     if [[ ${#panes[@]} -gt 0 ]]; then
-        [[ -n $quiet ]] || say "closing the ALICE, EVE and BOB panes"
+        log "closing the ALICE, EVE and BOB panes"
         mapfile -t pids < <(server_pids tm)
         for p in "${panes[@]}"; do tm kill-pane -t "$p" 2>/dev/null; done
         [[ ${#pids[@]} -gt 0 ]] && reap "${pids[@]}"
@@ -158,18 +235,18 @@ end_stage() {
     fi
 
     if stage0_net_up; then
-        say "removing Eve's iptables rules, the namespaces and the bridge"
+        log "removing Eve's iptables rules, the namespaces and the bridge"
         stage0_net_down
         did=1
     fi
 
     [[ -n $CONTROL_PANE ]] && tm select-pane -t "$CONTROL_PANE" 2>/dev/null
-    if [[ $did -eq 1 ]]; then
-        say "ended${CURRENT:+ stage $CURRENT}."
+    if [[ $did -eq 1 || -n $CUR_STAGE ]]; then
+        log "ended${CUR_STAGE:+ stage $CUR_STAGE ($CUR_BEAT)}."
     elif [[ -z $quiet ]]; then
         say "nothing is running."
     fi
-    CURRENT=""
+    CUR_STAGE="" CUR_BEAT="" CUR_FAILED=""
 }
 
 # ---------------------------------------------------------------------------
@@ -195,13 +272,24 @@ cleanup_previous() {
         say "start: removing leftover stage-0 namespaces, bridge and iptables rules"
         stage0_net_down
     fi
+    # Log files of earlier consoles (./start makes a new one each time).
+    find /tmp -maxdepth 1 -name 'cs407-console.*.log' -user 0 -delete 2>/dev/null
+    return 0
 }
 
 # ---------------------------------------------------------------------------
 # stage <code> [beat]
 # ---------------------------------------------------------------------------
+# The wire diagram of a stage (0-local shares stage 0's).
+show_wire() {
+    local file="$SCRIPTS_DIR/wire/${1%-local}.txt"
+    [[ -r $file ]] || return 0
+    echo
+    cat "$file"
+}
+
 cmd_stage() {
-    local stage=${1:-} beat=${2:-} beats rc
+    local stage=${1:-} beat=${2:-} beats rc msg
     if [[ -z $stage || $# -gt 2 ]]; then
         err "usage: stage <code> [beat]   (type 'help' for the codes)"
         return
@@ -217,7 +305,17 @@ cmd_stage() {
         return
     fi
 
-    end_stage quiet
+    # Every stage needs an explicit `end`: never tear one down implicitly.
+    if stage_running; then
+        if [[ -z $CUR_STAGE ]]; then
+            err "a stage is still running — type 'end' first"
+        elif [[ -n $CUR_FAILED ]]; then
+            err "stage $CUR_STAGE ($CUR_BEAT) did not start but is still set up — type 'end' first"
+        else
+            err "stage $CUR_STAGE ($CUR_BEAT) is still running — type 'end' first"
+        fi
+        return
+    fi
 
     if [[ $stage != 0 ]] && ss -ltnH '( sport = :9000 or sport = :9001 )' | grep -q .; then
         err "port 9000 or 9001 is already in use (an old ./setup demo? run ./setup down):"
@@ -225,7 +323,11 @@ cmd_stage() {
         return
     fi
 
-    say "starting stage $stage, $beat"
+    # The launch's own output (progress, key generation, fingerprints, and
+    # anything a step prints on failure) goes to the LOG pane.
+    log ""
+    log "== $(date +%H:%M:%S) stage $stage, $beat =="
+    LAST_ERROR=$(mktemp)
     (
         set -euo pipefail
         if [[ $stage == 0 ]]; then
@@ -235,23 +337,48 @@ cmd_stage() {
             launch_localhost "$stage" "$beat"
         fi
         tm select-pane -t "$ALICE_PANE"
-    )
+    ) >>"${LOG_FILE:-/dev/stdout}" 2>&1
     rc=$?
-    CURRENT="$stage, $beat"
+    msg=$(cat "$LAST_ERROR" 2>/dev/null)
+    rm -f "$LAST_ERROR"
+    LAST_ERROR=""
+    CUR_STAGE=$stage CUR_BEAT=$beat CUR_FAILED=""
     if [[ $rc -eq 0 ]]; then
+        log "stage $stage ($beat) is up."
         say "stage $stage ($beat) running — type in ALICE, e.g. pay bob 100 usd; click here (or Ctrl-b ↑) and type 'end' when done"
-    elif [[ $rc -gt 128 ]]; then
-        err "interrupted. type 'end' to clean up."
-    else
-        err "stage $stage did not start (the panes show why). type 'end' to clean up, or try again."
+        show_wire "$stage"
+        return
     fi
+    CUR_FAILED=1
+    if [[ $rc -gt 128 ]]; then
+        log "interrupted."
+        err "stage $stage ($beat) interrupted. type 'end' to clean up."
+    else
+        err "stage $stage ($beat) did not start${msg:+: $msg}"
+        say "  details in the LOG pane (top right) and the stage panes. type 'end' to clean up, then try again."
+    fi
+}
+
+# clear: empty the CONTROL and LOG panes, scrollback included. The LOG pane's
+# tail keeps running; its file is not touched.
+cmd_clear() {
+    local lp
+    clear
+    [[ -n $CONTROL_PANE ]] && tm clear-history -t "$CONTROL_PANE" 2>/dev/null
+    lp=$(pane_by_role log)
+    if [[ -n $lp ]]; then
+        tm send-keys -R -t "$lp" 2>/dev/null
+        tm clear-history -t "$lp" 2>/dev/null
+    fi
+    return 0
 }
 
 cmd_help() {
     cat <<'EOF'
 commands:
-  stage <code> [beat]   start a stage (ends the running one first)
+  stage <code> [beat]   start a stage (one at a time: 'end' the running one first)
   end                   stop the running stage
+  clear                 clear this pane and the LOG pane
   exit | quit | Ctrl-D  end, close the console, back to your terminal
   help                  this list
 
@@ -266,12 +393,14 @@ stage    what it adds                              beats (first = default)
 
 examples: stage 0    stage 1c    stage 1c drop    stage 3 mitm-own-key
 panes: click one, or Ctrl-b then an arrow key (Ctrl-b ↑ comes back here).
+progress and details: the LOG pane (top right).
 EOF
 }
 
 cmd_exit() {
     end_stage quiet
     say "bye."
+    [[ -n $LOG_FILE ]] && rm -f "$LOG_FILE"
     tm kill-server   # ends this pane too; ./start's attach then returns
     exit 0
 }
@@ -317,6 +446,7 @@ repl() {
         case "${words[0]}" in
         stage) cmd_stage "${words[@]:1}" ;;
         end) end_stage ;;
+        clear) cmd_clear ;;
         exit | quit) cmd_exit ;;
         help | '?') cmd_help ;;
         *) err "unknown command '${words[0]}'. type 'help' for the list." ;;
@@ -327,8 +457,9 @@ repl() {
 case "$MODE" in
 repl) repl ;;
 cleanup) cleanup_previous ;;
+relayout) relayout ;;
 *)
-    echo "usage: $0 repl|cleanup --user NAME --repo DIR   (started by ./start)" >&2
+    echo "usage: $0 repl|cleanup|relayout --user NAME --repo DIR [--log FILE]   (started by ./start)" >&2
     exit 2
     ;;
 esac

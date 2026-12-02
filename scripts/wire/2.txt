@@ -1,0 +1,18 @@
+ON THE WIRE -- stage 2: X25519 key exchange, no pre-shared key         (docs/PROTOCOL.md)
+                              +-----------+---------+-------+
+  HELLO        Alice -> Bob   | length(4) | type(1) | A(32) |
+                              |    33     |  0x01   |       |   A = X25519(a, G), a fresh and random
+                              +-----------+---------+-------+
+  HELLO_REPLY  Bob -> Alice   | length(4) | type(1) | B(32) |
+                              |    33     |  0x02   |       |   B = X25519(b, G), b fresh and random
+                              +-----------+---------+-------+
+  both:  Z = X25519(a, B) = X25519(b, A);   k_E = okm[0:32],  k_M = okm[32:64],  where
+         okm = HKDF-SHA256(ikm = Z, salt = A || B, info = "cs407-messenger/v2/keys", length = 64)
+    +-----------+---------+--------+--------+--------+-----------+---------+
+    | length(4) | type(1) | dir(1) | seq(8) | iv(16) | ct(16*n)  | tag(32) |   DATA: the stage-1c frame
+    +-----------+---------+--------+--------+--------+-----------+---------+   with a type byte
+    |    74     |  0x10   |  0x00  |   0    | random | 16 (n=1)  |  HMAC   |  <- "pay bob 100 usd"
+    +-----------+---------+--------+--------+--------+-----------+---------+
+    tag = HMAC-SHA256(k_M, type || dir || seq || iv || ct),   ct = AES-256-CBC-Enc(k_E, iv, pad(text))
+  Eve sees A and B but cannot compute Z: iv, ct and tag are opaque. But nothing says WHO sent A
+  or B, so she can run her own exchange with each side (mitm) and re-encrypt in between.

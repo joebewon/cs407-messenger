@@ -1,0 +1,15 @@
+ON THE WIRE -- stage 1c: sequence numbers and direction   Alice --> Eve --> Bob (docs/PROTOCOL.md)
+
+    +-----------+--------+--------+--------+-----------+---------+
+    | length(4) | dir(1) | seq(8) | iv(16) | ct(16*n)  | tag(32) |     frame = length || body
+    +-----------+--------+--------+--------+-----------+---------+
+    |    73     |  0x00  |   0    | random | 16 (n=1)  |  HMAC   |  <- Alice's first frame:
+    +-----------+--------+--------+--------+-----------+---------+     "pay bob 100 usd"
+
+    dir = 0x00 Alice -> Bob, 0x01 Bob -> Alice;  seq = sender's frame count in that direction, from 0
+    ct  = AES-256-CBC-Enc(k_E, iv, pad(text))
+    tag = HMAC-SHA256(k_M, dir || seq || iv || ct)       k_E || k_M = keys/psk.bin (pre-shared)
+    receiver, in order: 1. tag  2. dir is incoming  3. seq == receive counter  4. decrypt, count + 1
+
+  Eve: dir and seq are readable but covered by the tag; iv, ct and tag are opaque.
+  A replayed frame fails 3, a reflected one fails 2, a dropped one leaves a gap: every later seq fails 3.

@@ -22,34 +22,48 @@ terminal; it asks for your sudo password **once** and then never again:
 ./start
 ```
 
-You get one pane, the CONTROL pane, with a `cs407>` prompt. `stage <code>`
-opens Alice, Eve and Bob below it, starts them in the right order (Bob, then
-Eve, then Alice, each once the previous one is listening) and puts the cursor
-in Alice's pane, so you can type straight away, e.g. `pay bob 100 usd`:
+You get two panes: the CONTROL pane with a `cs407>` prompt (left, 3/4 of the
+width) and the LOG pane (right, 1/4). `stage <code>` opens Alice, Eve and Bob
+in a row below them (1/3 of the height), starts them in the right order (Bob,
+then Eve, then Alice, each once the previous one is listening) and puts the
+cursor in Alice's pane, so you can type straight away, e.g. `pay bob 100 usd`:
 
 ```
-┌──────────────────────────────────────────────────────────────┐
-│ CONTROL — type help                                          │
-│ cs407> stage 1c                                              │
-│ stage 1c (replay) running — type in ALICE ...                │
-├────────────────────┬────────────────────┬────────────────────┤
-│ ALICE              │ EVE — stage 1c,    │ BOB                │
-│                    │ replay             │                    │
-│ pay bob 100 usd    │ [alice -> bob] ... │ alice> pay bob ... │
-│                    │                    │                    │
-└────────────────────┴────────────────────┴────────────────────┘
+┌───────────────────────────────────────────────┬──────────────────┐
+│ CONTROL — type help                           │ LOG              │
+│ cs407> stage 1c                               │ == stage 1c, ... │
+│ stage 1c (replay) running — type in ALICE ... │   starting Bob   │
+│                                               │   starting Eve   │
+│ ON THE WIRE -- stage 1c: ...                  │   starting Alice │
+│ | length(4) | dir(1) | seq(8) | iv(16) | ...  │                  │
+├─────────────────────┬──────────────────────┬──┴──────────────────┤
+│ ALICE               │ EVE — stage 1c, ...  │ BOB                 │
+│ pay bob 100 usd     │ [alice -> bob] 73 .. │ alice> pay bob ...  │
+└─────────────────────┴──────────────────────┴─────────────────────┘
 ```
+
+The CONTROL pane shows only the prompt, errors, and for a running stage one
+status line plus a diagram of what travels on the wire at that stage (field
+names and sizes from `docs/PROTOCOL.md`; the files are `scripts/wire/<stage>.txt`).
+Everything the launch and teardown do (namespaces, key generation, the stage-3
+fingerprints, the spoofer restoring the ARP caches, ...) goes to the LOG pane.
+If a stage fails to start, the prompt shows the error and the LOG pane the
+details.
 
 | Command | What it does |
 |---|---|
-| `stage <code> [beat]` | start a stage (ends the running one first) |
-| `end` | stop the running stage; the control pane stays |
+| `stage <code> [beat]` | start a stage; one at a time: if one is running, it says so and does nothing |
+| `end` | stop the running stage; the control and log panes stay |
+| `clear` | clear the CONTROL and LOG panes |
 | `exit` (or `quit`, or Ctrl-D) | `end`, close the console, back to your terminal |
 | `help` | list the commands, stages and beats |
 
+Every stage needs an explicit `end` before the next `stage`, also one that
+failed to start: `stage` never tears a running stage down for you.
+
 To get back to the control pane: click it, or press Ctrl-b then ↑. Ctrl-C at
 the prompt only clears the line. Bob and Eve serve one session each then exit,
-so every beat is a fresh `stage`. A pane whose process has exited keeps its
+so every beat is `end` and a fresh `stage`. A pane whose process has exited keeps its
 output and shows `[exited, status N]`. The first beat listed is the default (so
 `stage 1c` runs the replay beat):
 
@@ -70,7 +84,7 @@ dials Bob's real address `10.0.0.2:9000` and Eve hijacks it with ARP spoofing;
 the spoofer runs in a hidden tmux window. `end` stops the spoofer first (it
 re-ARPs, so both caches heal), then Alice/Bob/Eve, then removes Eve's iptables
 rules, the namespaces and the bridge. `stage 3` prints both fingerprints in the
-control pane. Missing key material (`keys/psk.bin` for 1a–1c,
+LOG pane. Missing key material (`keys/psk.bin` for 1a–1c,
 `keys/{alice,bob,eve}.pem` for stage 3) is generated automatically, as you.
 
 Why sudo once: stage 0 needs root, and Ubuntu caches sudo per terminal, so a

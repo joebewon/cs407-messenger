@@ -1,0 +1,14 @@
+ON THE WIRE -- stage 1b: encrypt-then-MAC                 Alice --> Eve --> Bob (docs/PROTOCOL.md)
+
+    +-----------+--------+---------------------+---------+
+    | length(4) | iv(16) | ct (16 * n, n >= 1) | tag(32) |     frame = length || body
+    +-----------+--------+---------------------+---------+
+    |    64     | random | 16 bytes (n = 1)    |  HMAC   |  <- "pay bob 100 usd" pads to one block
+    +-----------+--------+---------------------+---------+
+
+    ct  = AES-256-CBC-Enc(k_E, iv, pad(text))
+    tag = HMAC-SHA256(k_M, iv || ct)                 k_E || k_M = keys/psk.bin (pre-shared)
+    receiver: recompute the tag, compare in constant time, reject WITHOUT decrypting on mismatch
+
+  Eve: iv, ct and tag are opaque, and any change to them is rejected.
+  But a recorded frame is still a valid frame: sent again (replay), or back to Alice (reflect).

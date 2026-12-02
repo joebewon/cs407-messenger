@@ -1,0 +1,10 @@
+ON THE WIRE -- stage 0: plaintext        Alice --> Eve --> Bob, one frame per message (docs/PROTOCOL.md)
+
+    +-----------+-----------------------+
+    | length(4) | text (UTF-8)          |     frame = length || body
+    +-----------+-----------------------+     length = bytes in the body, 4-byte unsigned big-endian
+    |    15     | pay bob 100 usd       |  <- what Alice types travels as is
+    +-----------+-----------------------+
+
+  Eve reads every byte, and can rewrite them: the tamper beat swaps bob -> eve and 100 -> 900,
+  so Bob receives  | 15 | pay eve 900 usd |  and executes it. Nothing on the wire can tell him.

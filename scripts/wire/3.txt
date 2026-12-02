@@ -1,0 +1,17 @@
+ON THE WIRE -- stage 3: signed handshake, pinned fingerprints          (docs/PROTOCOL.md)
+                 +-----------+---------+-------+--------+-----------+------------+
+  HELLO          | length(4) | type(1) | A(32) | len(2) | pk_A(DER) |              Alice -> Bob
+                 |    457    |  0x01   |       |  422   | 422 bytes |
+                 +-----------+---------+-------+--------+-----------+------------+
+  HELLO_REPLY    | length(4) | type(1) | B(32) | len(2) | pk_B(DER) | sig_B(384) | Bob -> Alice
+                 |    841    |  0x02   |       |  422   | 422 bytes |  RSA-PSS   |
+                 +-----------+---------+-------+--------+-----------+------------+
+  FINISH         | length(4) | type(1) | sig_A(384) |                              Alice -> Bob
+                 |    385    |  0x03   |  RSA-PSS   |
+                 +-----------+---------+------------+
+  sig_B = Sign(sk_B, "cs407-messenger/v3/responder" || A || B || fp_A || fp_B)    fp = SHA-256(pk),
+  sig_A = Sign(sk_A, "cs407-messenger/v3/initiator" || A || B || fp_A || fp_B)    pinned out of band
+  keys as in stage 2, info = "cs407-messenger/v3/keys"; then DATA frames, unchanged from stage 2:
+    | length(4) 74 | type(1) 0x10 | dir(1) | seq(8) | iv(16) | ct(16*n) | tag(32) |  <- "pay bob 100 usd"
+  Eve: iv, ct, tag opaque. Swapping A or B breaks sig_B (Alice aborts: bad signature);
+  sending her own pk_B fails Alice's pinned fingerprint for Bob.

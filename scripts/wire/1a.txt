@@ -1,0 +1,13 @@
+ON THE WIRE -- stage 1a: AES-CBC, pre-shared key          Alice --> Eve --> Bob (docs/PROTOCOL.md)
+
+    +-----------+--------+---------------------+
+    | length(4) | iv(16) | ct (16 * n, n >= 1) |     frame = length || body, length = 4-byte big-endian
+    +-----------+--------+---------------------+
+    |    32     | random | 16 bytes (n = 1)    |  <- "pay bob 100 usd" (15 bytes) pads to one block
+    +-----------+--------+---------------------+
+
+    iv fresh and uniform per message;  ct = AES-256-CBC-Enc(k_E, iv, pad(text))
+    k_E = first 32 bytes of keys/psk.bin, given to both in advance
+
+  Eve sees only iv and ct (opaque: she learns the length to the nearest block, nothing else).
+  But nothing checks them: XORing delta into iv XORs delta into Bob's first plaintext block.

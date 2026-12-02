@@ -5,12 +5,13 @@
 #   ./start            open the console (asks for your sudo password once)
 #   ./start --help
 #
-# It opens a tmux window with one pane, the CONTROL pane, and a `cs407>` prompt:
+# It opens a tmux window with the CONTROL pane (a `cs407>` prompt) and, to its
+# right, the LOG pane (progress of every launch and teardown):
 #
-#   stage <code> [beat]   start a stage below the prompt: ALICE | EVE | BOB
-#   end                   stop it
+#   stage <code> [beat]   start a stage below them: ALICE | EVE | BOB
+#   end                   stop it (needed before the next `stage`)
+#   clear                 clear the CONTROL and LOG panes
 #   exit                  close everything, back to this terminal
-#   help
 #
 # Why sudo, and only once: stage 0 needs root (namespaces, iptables, ARP), and
 # Ubuntu caches sudo per terminal, so a tmux pane could not reuse this
@@ -32,7 +33,7 @@ SESSION=cs407
 die() { echo "start: error: $*" >&2; exit 1; }
 warn() { echo "start: warning: $*" >&2; }
 
-usage() { sed -n '3,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '3,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 # ---------------------------------------------------------------------------
 # Part 2, as root (re-run by part 1 through sudo): clean up any previous run,
@@ -46,16 +47,33 @@ root_main() {
     # the usual order (spoofer, processes, iptables, namespaces).
     bash "$CONSOLE" cleanup --user "$user" --repo "$REPO_DIR"
 
+    # The LOG pane follows this file; the console appends its progress to it.
+    local log
+    log=$(mktemp /tmp/cs407-console.XXXXXX.log)
+    chmod 644 "$log"
+    echo "LOG — progress of every stage launch and teardown ($log)" >>"$log"
+
     # The control pane runs the prompt. The loop restarts it if it ever dies
     # unexpectedly; `exit` in the console kills the whole server instead.
-    local q_console q_user q_repo
+    local q_console q_user q_repo q_log
     printf -v q_console '%q' "$CONSOLE"
     printf -v q_user '%q' "$user"
     printf -v q_repo '%q' "$REPO_DIR"
-    local control="while :; do bash $q_console repl --user $q_user --repo $q_repo; sleep 1; done"
+    printf -v q_log '%q' "$log"
+    local control="while :; do bash $q_console repl --user $q_user --repo $q_repo --log $q_log; sleep 1; done"
+    # The log pane: Ctrl-C / Ctrl-\ / Ctrl-Z there must not stop the tail
+    # (ignored signals stay ignored across exec); typing there is not echoed.
+    local logview="trap '' INT QUIT TSTP; stty -echo 2>/dev/null; exec tail -n +1 -F $q_log 2>/dev/null"
 
-    local size=()
-    [[ $attach == no ]] && size=(-x 200 -y 50)   # detached test runs need a size
+    # Create the window at this terminal's size, so the pane proportions hold
+    # from the first attach (detached test runs get a fixed size).
+    local size=() rows="" cols=""
+    if [[ $attach == no ]]; then
+        size=(-x 200 -y 50)
+    else
+        read -r rows cols < <(stty size 2>/dev/null) || true
+        [[ $rows =~ ^[0-9]+$ && $cols =~ ^[0-9]+$ ]] && size=(-x "$cols" -y "$rows")
+    fi
     # -f /dev/null: ignore any ~/.tmux.conf so the layout is predictable.
     tmux -L "$SOCKET" -f /dev/null new-session -d -s "$SESSION" -n demo \
         -c "$REPO_DIR" "${size[@]}" "$control"
@@ -69,6 +87,15 @@ root_main() {
     "${t[@]}" set-option -g pane-border-status top >/dev/null
     "${t[@]}" set-option -g pane-border-format ' #[bold]#{@title}#[default] ' >/dev/null
     "${t[@]}" set-option -p -t "$SESSION:demo" @title "CONTROL — type help" >/dev/null
+    "${t[@]}" set-option -p -t "$SESSION:demo" @role control >/dev/null
+    # LOG: the right quarter of the top row (console.sh relayout fixes the
+    # exact sizes, also after every window resize).
+    local log_pane
+    log_pane=$("${t[@]}" split-window -h -d -l 25% -t "$SESSION:demo" -c "$REPO_DIR" -P -F '#{pane_id}' "$logview")
+    "${t[@]}" set-option -p -t "$log_pane" @title "LOG" >/dev/null
+    "${t[@]}" set-option -p -t "$log_pane" @role log >/dev/null
+    "${t[@]}" set-hook -g window-resized "run-shell -b 'bash $q_console relayout >/dev/null 2>&1 || true'" >/dev/null
+    bash "$CONSOLE" relayout
     # No accidental pane/window kills mid-demo (use `end` / `exit` instead).
     "${t[@]}" unbind-key x 2>/dev/null || true
     "${t[@]}" unbind-key '&' 2>/dev/null || true
