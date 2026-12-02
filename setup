@@ -89,7 +89,7 @@ wait_poison() {
 # Send a shell command line into a tmux pane and press Enter. The pane runs an
 # interactive shell, so the command's output stays on screen after it exits and
 # the student can re-run or Ctrl-D it.
-pane_run() { tm send-keys -t "$1" "$2" Enter; }
+pane_run() { tm send-keys -t "$1" "clear; $2" Enter; }   # clear hides the long command line
 
 # ---------------------------------------------------------------------------
 # Stage / beat validation.
