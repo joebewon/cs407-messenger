@@ -105,9 +105,10 @@ eve_extra() {
 # ---------------------------------------------------------------------------
 # Polling.
 # ---------------------------------------------------------------------------
-# True if a tmux pane's process has exited (the pane is kept by remain-on-exit).
+# True if a tmux pane's process has exited: the pane is dead (kept by
+# remain-on-exit), or the caller's pane command marked it with @exited.
 pane_dead() {
-    [[ $(tm display-message -p -t "$1" '#{pane_dead}' 2>/dev/null) == 1 ]]
+    [[ $(tm display-message -p -t "$1" '#{pane_dead}#{@exited}' 2>/dev/null) == *1* ]]
 }
 
 # Poll until something is LISTENING on a port, or time out. We inspect the

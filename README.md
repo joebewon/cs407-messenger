@@ -15,11 +15,77 @@ uv run pytest -q
 
 ## Demo launcher
 
-`./setup` starts a whole demo beat — Bob, Eve and Alice — in one tmux session
-(`cs407`): Eve across the top, Bob bottom-left, Alice bottom-right. Bob and Eve
-each serve one session then exit, so every beat is a fresh launch; `setup` always
-tears the previous one down first. You end up attached with Alice's pane active —
-just type your message (e.g. `pay bob 100 usd`) there.
+`./start` opens an interactive demo console in tmux. Run it in your normal
+terminal; it asks for your sudo password **once** and then never again:
+
+```sh
+./start
+```
+
+You get one pane, the CONTROL pane, with a `cs407>` prompt. `stage <code>`
+opens Alice, Eve and Bob below it, starts them in the right order (Bob, then
+Eve, then Alice, each once the previous one is listening) and puts the cursor
+in Alice's pane, so you can type straight away, e.g. `pay bob 100 usd`:
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ CONTROL — type help                                          │
+│ cs407> stage 1c                                              │
+│ stage 1c (replay) running — type in ALICE ...                │
+├────────────────────┬────────────────────┬────────────────────┤
+│ ALICE              │ EVE — stage 1c,    │ BOB                │
+│                    │ replay             │                    │
+│ pay bob 100 usd    │ [alice -> bob] ... │ alice> pay bob ... │
+│                    │                    │                    │
+└────────────────────┴────────────────────┴────────────────────┘
+```
+
+| Command | What it does |
+|---|---|
+| `stage <code> [beat]` | start a stage (ends the running one first) |
+| `end` | stop the running stage; the control pane stays |
+| `exit` (or `quit`, or Ctrl-D) | `end`, close the console, back to your terminal |
+| `help` | list the commands, stages and beats |
+
+To get back to the control pane: click it, or press Ctrl-b then ↑. Ctrl-C at
+the prompt only clears the line. Bob and Eve serve one session each then exit,
+so every beat is a fresh `stage`. A pane whose process has exited keeps its
+output and shows `[exited, status N]`. The first beat listed is the default (so
+`stage 1c` runs the replay beat):
+
+| Stage | What it adds | Beats |
+|---|---|---|
+| `0` | real interception (namespaces + ARP spoof) | `tamper`, `passive` |
+| `0-local` | the stage-0 plaintext attack on localhost | `tamper`, `passive` |
+| `1a` | AES-CBC, pre-shared key | `tamper`, `passive`, `record` |
+| `1b` | encrypt-then-MAC | `replay`, `tamper`, `reflect`, `passive`, `record` |
+| `1c` | sequence numbers + direction | `replay`, `tamper`, `reflect`, `drop`, `passive`, `record` |
+| `2` | X25519 key exchange | `mitm`, `passive`, `record` |
+| `3` | signed handshake, pinned fingerprints | `mitm`, `mitm-own-key`, `passive`, `record` |
+
+Examples: `stage 0`, `stage 1c drop`, `stage 3 mitm-own-key`.
+
+`stage 0` is the real attack of the "Real interception" section below: Alice
+dials Bob's real address `10.0.0.2:9000` and Eve hijacks it with ARP spoofing;
+the spoofer runs in a hidden tmux window. `end` stops the spoofer first (it
+re-ARPs, so both caches heal), then Alice/Bob/Eve, then removes Eve's iptables
+rules, the namespaces and the bridge. `stage 3` prints both fingerprints in the
+control pane. Missing key material (`keys/psk.bin` for 1a–1c,
+`keys/{alice,bob,eve}.pem` for stage 3) is generated automatically, as you.
+
+Why sudo once: stage 0 needs root, and Ubuntu caches sudo per terminal, so a
+tmux pane could not reuse your terminal's sudo. `./start` therefore runs the
+tmux server itself as root (its own socket, `cs407`): every pane is root and
+never prompts, while Alice, Bob, Eve and keygen still run as you. On WSL2 run
+`sudo apt install tmux iptables` once. If anything gets stuck, run `./start`
+again: it cleans up whatever a previous run (or `./setup 0`) left behind. With
+the mouse on, hold Shift while dragging to select text in Windows Terminal.
+
+### Fallback: `./setup` (non-interactive)
+
+`./setup` starts one beat per command, in a tmux session `cs407` (Eve across the
+top, Bob bottom-left, Alice bottom-right), and tears the previous one down first.
+It takes the same stage codes and beats:
 
 ```sh
 sudo -v                  # cache sudo credentials (only needed for stage 0)
@@ -28,31 +94,11 @@ sudo -v                  # cache sudo credentials (only needed for stage 0)
 ./setup --help
 ```
 
-The first beat listed for each stage is the default (so `./setup 1c` runs the
-replay beat):
-
-| Stage | What it adds | Beats |
-|---|---|---|
-| `0` | real interception (namespaces + ARP spoof; **needs sudo**) | `tamper`, `passive` |
-| `0-local` | the stage-0 plaintext attack on localhost (no sudo) | `tamper`, `passive` |
-| `1a` | AES-CBC, pre-shared key | `tamper`, `passive`, `record` |
-| `1b` | encrypt-then-MAC | `replay`, `tamper`, `reflect`, `passive`, `record` |
-| `1c` | sequence numbers + direction | `replay`, `tamper`, `reflect`, `drop`, `passive`, `record` |
-| `2` | X25519 key exchange | `mitm`, `passive`, `record` |
-| `3` | signed handshake, pinned fingerprints | `mitm`, `mitm-own-key`, `passive`, `record` |
-
-`./setup 0` is the real attack of the "Real interception" section below: Alice
-dials Bob's real address `10.0.0.2:9000` and Eve hijacks it with ARP spoofing.
-It needs cached sudo credentials, so run `sudo -v` first. The launcher runs the
-tmux server itself under sudo (on a separate socket `cs407-root`) so the panes
-are root and never prompt for a password mid-demo, while Alice/Bob/Eve still run
-as you inside the namespaces. On WSL2 also `sudo apt install tmux iptables` once.
-Missing key material (`keys/psk.bin` for 1a–1c, `keys/{alice,bob,eve}.pem` for
-stage 3) is generated automatically on first use.
-
-`./setup down` removes everything the launcher and the namespace scripts create
-(both tmux sessions, the namespaces, the bridge and Eve's iptables rules) and is
-safe to run when nothing is up. It never touches your real ARP or iptables state.
+`./setup 0` runs its tmux server under sudo on a separate socket (`cs407-root`)
+for the same reason as `./start`. `./setup down` removes everything the launcher
+and the namespace scripts create (both tmux sessions, the namespaces, the bridge
+and Eve's iptables rules) and is safe to run when nothing is up. Neither
+launcher touches your real ARP or iptables state.
 
 ## Bob's payment service
 
