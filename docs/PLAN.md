@@ -147,10 +147,11 @@ Stage 0:
 ## Repository layout
 
 ```
+setup                 one-command demo launcher (tmux; ./setup <stage> [beat])
 docs/PLAN.md          this file
 docs/PROTOCOL.md      wire format per stage
 src/finalproject_messenger/   framing, channel layers, alice/bob/eve entry points
-scripts/              namespace setup and teardown, demo launcher
+scripts/              namespace setup and teardown, ARP spoof, transparent proxy
 tests/                framing and channel tests
 ```
 

@@ -23,6 +23,13 @@ for ns in "${NAMESPACES[@]}"; do
     ip netns del "$ns" 2>/dev/null || true
 done
 
+# Defensive: if a previous run crashed (or a process in a namespace outlived
+# the netns delete), its veth can be orphaned in the root namespace, which would
+# make the next netns_up.sh fail with "File exists". Remove any that remain.
+for ns in "${NAMESPACES[@]}"; do
+    ip link del "veth-$ns" 2>/dev/null || true
+done
+
 ip link del "$BRIDGE" 2>/dev/null || true
 
 echo "torn down: namespaces ${NAMESPACES[*]}, bridge $BRIDGE, Eve's nat rules"

@@ -13,6 +13,47 @@ uv sync
 uv run pytest -q
 ```
 
+## Demo launcher
+
+`./setup` starts a whole demo beat — Bob, Eve and Alice — in one tmux session
+(`cs407`): Eve across the top, Bob bottom-left, Alice bottom-right. Bob and Eve
+each serve one session then exit, so every beat is a fresh launch; `setup` always
+tears the previous one down first. You end up attached with Alice's pane active —
+just type your message (e.g. `pay bob 100 usd`) there.
+
+```sh
+sudo -v                  # cache sudo credentials (only needed for stage 0)
+./setup <stage> [beat]   # start a demo
+./setup down             # tear everything down
+./setup --help
+```
+
+The first beat listed for each stage is the default (so `./setup 1c` runs the
+replay beat):
+
+| Stage | What it adds | Beats |
+|---|---|---|
+| `0` | real interception (namespaces + ARP spoof; **needs sudo**) | `tamper`, `passive` |
+| `0-local` | the stage-0 plaintext attack on localhost (no sudo) | `tamper`, `passive` |
+| `1a` | AES-CBC, pre-shared key | `tamper`, `passive`, `record` |
+| `1b` | encrypt-then-MAC | `replay`, `tamper`, `reflect`, `passive`, `record` |
+| `1c` | sequence numbers + direction | `replay`, `tamper`, `reflect`, `drop`, `passive`, `record` |
+| `2` | X25519 key exchange | `mitm`, `passive`, `record` |
+| `3` | signed handshake, pinned fingerprints | `mitm`, `mitm-own-key`, `passive`, `record` |
+
+`./setup 0` is the real attack of the "Real interception" section below: Alice
+dials Bob's real address `10.0.0.2:9000` and Eve hijacks it with ARP spoofing.
+It needs cached sudo credentials, so run `sudo -v` first. The launcher runs the
+tmux server itself under sudo (on a separate socket `cs407-root`) so the panes
+are root and never prompt for a password mid-demo, while Alice/Bob/Eve still run
+as you inside the namespaces. On WSL2 also `sudo apt install tmux iptables` once.
+Missing key material (`keys/psk.bin` for 1a–1c, `keys/{alice,bob,eve}.pem` for
+stage 3) is generated automatically on first use.
+
+`./setup down` removes everything the launcher and the namespace scripts create
+(both tmux sessions, the namespaces, the bridge and Eve's iptables rules) and is
+safe to run when nothing is up. It never touches your real ARP or iptables state.
+
 ## Bob's payment service
 
 Bob runs a payment service. Alice sends it orders in a published format,

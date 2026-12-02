@@ -1,0 +1,431 @@
+#!/usr/bin/env bash
+#
+# setup — one-command demo launcher for the CS 407 break-then-fix messenger.
+#
+# Usage:
+#   sudo -v                 # cache sudo credentials (needed for ./setup 0)
+#   ./setup <stage> [beat]  # start a demo
+#   ./setup down            # tear everything down
+#   ./setup --help
+#
+# A demo is three processes — Bob, Eve, Alice — laid out in a tmux session
+# called "cs407" (window "demo"): Eve across the top, Bob bottom-left, Alice
+# bottom-right. Bob and Eve each serve exactly one session then exit, so every
+# beat is a fresh launch; this script always tears the previous one down first.
+#
+# Stages:
+#   0        real interception in Linux network namespaces (ARP spoof + iptables
+#            REDIRECT/SNAT). Needs sudo. Alice dials Bob's real address.
+#   0-local  the same stage-0 plaintext attack on localhost (no sudo).
+#   1a 1b 1c 2 3   localhost, no sudo.
+#
+# The script is intentionally verbose and commented: the student should be able
+# to read it and explain every step of the demo.
+
+set -euo pipefail
+
+# ---------------------------------------------------------------------------
+# Paths and constants.
+# ---------------------------------------------------------------------------
+# /usr/sbin and /sbin hold ip/iptables, which a non-root login PATH often omits.
+export PATH="$PATH:/usr/sbin:/sbin"
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO_DIR=$SCRIPT_DIR
+SCRIPTS_DIR="$REPO_DIR/scripts"
+MESSENGER="$REPO_DIR/.venv/bin/messenger"
+
+SESSION=cs407          # tmux session name (both sockets use the same name)
+ROOT_SOCKET=cs407-root # separate tmux socket whose server runs as root (stage 0)
+BRIDGE=br-cs407        # must match scripts/netns_up.sh
+
+# The real human running the demo. For stage 0 this is who Alice/Bob/Eve run as
+# inside the namespaces (via scripts/in_ns.sh), even though the plumbing is root.
+INVOKING_USER=$(id -un)
+
+# Filled in by configure_stage().
+TMUX_CMD=()            # how to talk to the right tmux server
+STAGE=""               # canonical stage label used in titles
+BEAT=""                # chosen beat
+
+# ---------------------------------------------------------------------------
+# Small helpers.
+# ---------------------------------------------------------------------------
+die() { echo "setup: error: $*" >&2; exit 1; }
+note() { echo "setup: $*"; }
+
+# Run a command in the chosen tmux server.
+tm() { "${TMUX_CMD[@]}" "$@"; }
+
+# Poll until something is LISTENING on a port, or time out (~10s). We inspect
+# the listening socket with ss rather than connecting, because Bob and Eve each
+# serve exactly one session then exit — a probe connection would consume it.
+#   wait_listen DESCRIPTION PORT [NAMESPACE]
+# With a namespace, the probe runs inside it via sudo (stage 0).
+wait_listen() {
+    local desc=$1 port=$2 ns=${3:-}
+    local pre=() i
+    [[ -n $ns ]] && pre=(sudo -n ip netns exec "$ns")
+    for ((i = 0; i < 100; i++)); do
+        if "${pre[@]}" ss -ltnH "sport = :$port" 2>/dev/null | grep -q .; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    die "timed out waiting for $desc to listen on port $port"
+}
+
+# Poll Alice's ARP cache until the spoofer has pointed 10.0.0.2 at Eve's MAC.
+wait_poison() {
+    local i n
+    for ((i = 0; i < 150; i++)); do
+        n=$(sudo -n ip netns exec alice ip neigh show 10.0.0.2 2>/dev/null || true)
+        [[ $n == *"02:00:00:00:00:03"* ]] && return 0
+        sleep 0.1
+    done
+    die "timed out waiting for Alice's ARP cache to be poisoned (expected 02:00:00:00:00:03)"
+}
+
+# Send a shell command line into a tmux pane and press Enter. The pane runs an
+# interactive shell, so the command's output stays on screen after it exits and
+# the student can re-run or Ctrl-D it.
+pane_run() { tm send-keys -t "$1" "$2" Enter; }
+
+# ---------------------------------------------------------------------------
+# Stage / beat validation.
+# ---------------------------------------------------------------------------
+# Valid beats per stage (first listed is the default).
+valid_beats() {
+    case "$1" in
+    0 | 0-local) echo "tamper passive" ;;
+    1a) echo "tamper passive record" ;;
+    1b) echo "replay tamper reflect passive record" ;;
+    1c) echo "replay tamper reflect drop passive record" ;;
+    2) echo "mitm passive record" ;;
+    3) echo "mitm mitm-own-key passive record" ;;
+    *) echo "" ;;
+    esac
+}
+
+# Build Eve's mode-specific arguments for a (stage, beat). Echoes the argument
+# string; the caller prepends listen/upstream/stage.
+eve_extra() {
+    local stage=$1 beat=$2 rec_stage=${1#0-local}
+    case "$beat" in
+    passive) echo "--mode passive" ;;
+    tamper)
+        if [[ $stage == 0 || $stage == 0-local ]]; then
+            echo "--mode tamper --replace bob eve --replace 100 900"
+        else
+            # IV-flip tamper for the AES-CBC stages.
+            echo '--mode tamper --known "pay bob 100 usd" --want "pay eve 900 usd"'
+        fi
+        ;;
+    replay) echo "--mode replay" ;;
+    reflect) echo "--mode reflect" ;;
+    drop) echo "--mode drop --drop 2" ;;
+    mitm)
+        if [[ $stage == 2 ]]; then
+            echo "--mode mitm --replace bob eve --replace 100 900"
+        else
+            echo "--mode mitm"
+        fi
+        ;;
+    mitm-own-key) echo "--mode mitm --identity keys/eve.pem" ;;
+    record) echo "--mode passive --record recordings/${rec_stage}.jsonl" ;;
+    *) return 1 ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# Key material (generated as the invoking user, which is who runs ./setup for
+# the localhost stages).
+# ---------------------------------------------------------------------------
+ensure_psk() {
+    if [[ ! -f "$REPO_DIR/keys/psk.bin" ]]; then
+        note "generating keys/psk.bin"
+        (cd "$REPO_DIR" && "$MESSENGER" keygen psk)
+    fi
+}
+
+ensure_identities() {
+    local n
+    for n in alice bob eve; do
+        if [[ ! -f "$REPO_DIR/keys/$n.pem" ]]; then
+            note "generating keys/$n.pem"
+            (cd "$REPO_DIR" && "$MESSENGER" keygen identity --name "$n") >/dev/null
+        fi
+    done
+}
+
+# ---------------------------------------------------------------------------
+# Teardown. Idempotent and quiet when nothing is up. Runs on ./setup down and
+# at the start of every ./setup <stage>.
+# ---------------------------------------------------------------------------
+teardown() {
+    # 1. Localhost session on the default tmux socket (no privilege needed).
+    tmux kill-session -t "$SESSION" 2>/dev/null || true
+
+    # 2. Decide whether any stage-0 (namespace) state is up. These probes are
+    #    read-only and work without root.
+    local stage0_up=0
+    if ip netns list 2>/dev/null | grep -qwE 'alice|bob|eve'; then stage0_up=1; fi
+    if ip link show "$BRIDGE" >/dev/null 2>&1; then stage0_up=1; fi
+    if sudo -n true 2>/dev/null \
+        && sudo -n tmux -L "$ROOT_SOCKET" has-session -t "$SESSION" 2>/dev/null; then
+        stage0_up=1
+    fi
+    [[ $stage0_up -eq 0 ]] && return 0
+
+    # 3. Stage-0 teardown needs root. If credentials are not cached, say so
+    #    rather than triggering a password prompt.
+    if ! sudo -n true 2>/dev/null; then
+        echo "setup: stage 0 state is still up but sudo credentials are not cached." >&2
+        echo "       run:  sudo -v && ./setup down" >&2
+        return 0
+    fi
+
+    if sudo -n tmux -L "$ROOT_SOCKET" has-session -t "$SESSION" 2>/dev/null; then
+        # 3a. Stop the ARP spoofer FIRST and give it ~2s to re-ARP both sides,
+        #     so Alice's and Bob's caches heal while the namespaces still exist.
+        sudo -n tmux -L "$ROOT_SOCKET" send-keys -t "$SESSION:plumbing" C-c 2>/dev/null || true
+        sleep 2
+        # 3b. Kill the root tmux server. This ends Bob/Eve/Alice, which must be
+        #     gone before netns_down: a live process in a namespace keeps its
+        #     veth pinned, so deleting the namespace would orphan the veth and
+        #     break the next launch. Give the kernel a moment to reap them.
+        sudo -n tmux -L "$ROOT_SOCKET" kill-server 2>/dev/null || true
+        sleep 1
+    fi
+    # 3c. Remove Eve's iptables rules, then the namespaces and bridge. These
+    #     scripts only ever touch the namespaces and the bridge.
+    sudo -n bash "$SCRIPTS_DIR/eve_intercept.sh" off >/dev/null 2>&1 || true
+    sudo -n bash "$SCRIPTS_DIR/netns_down.sh" >/dev/null 2>&1 || true
+}
+
+# ---------------------------------------------------------------------------
+# tmux layout: Eve across the top, Bob bottom-left, Alice bottom-right.
+# Captures and returns pane ids via the globals EVE_PANE/BOB_PANE/ALICE_PANE.
+# ---------------------------------------------------------------------------
+EVE_PANE="" BOB_PANE="" ALICE_PANE=""
+build_layout() {
+    local title=$1
+    tm new-session -d -s "$SESSION" -n demo -c "$REPO_DIR"
+    tm set-option -t "$SESSION" -g pane-border-status top >/dev/null
+    tm set-option -t "$SESSION" -g pane-border-format " #{pane_title} " >/dev/null
+    # Keep a dead pane visible (holds final output if a process exits).
+    tm set-option -t "$SESSION" -g remain-on-exit on >/dev/null
+
+    EVE_PANE=$(tm display-message -t "$SESSION:demo" -p '#{pane_id}')
+    BOB_PANE=$(tm split-window -v -t "$EVE_PANE" -c "$REPO_DIR" -P -F '#{pane_id}')
+    ALICE_PANE=$(tm split-window -h -t "$BOB_PANE" -c "$REPO_DIR" -P -F '#{pane_id}')
+
+    tm select-pane -t "$EVE_PANE" -T "EVE — $title"
+    tm select-pane -t "$BOB_PANE" -T "BOB"
+    tm select-pane -t "$ALICE_PANE" -T "ALICE"
+}
+
+# ---------------------------------------------------------------------------
+# Attach (unless SETUP_NO_ATTACH is set, used by the test harness).
+# ---------------------------------------------------------------------------
+attach_session() {
+    if [[ -n ${SETUP_NO_ATTACH:-} ]]; then
+        note "SETUP_NO_ATTACH set; not attaching. Session '$SESSION' is running."
+        return 0
+    fi
+    if [[ ${#TMUX_CMD[@]} -gt 1 ]]; then
+        # Stage 0: root socket. Clear $TMUX so attach is not refused as nested.
+        exec env -u TMUX sudo -n tmux -L "$ROOT_SOCKET" attach -t "$SESSION"
+    elif [[ -n ${TMUX:-} ]]; then
+        exec tmux switch-client -t "$SESSION"
+    else
+        exec tmux attach -t "$SESSION"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Localhost stages (0-local, 1a, 1b, 1c, 2, 3).
+# ---------------------------------------------------------------------------
+run_localhost() {
+    local stage=$1 beat=$2
+    [[ -x "$MESSENGER" ]] || die ".venv/bin/messenger missing — run: uv sync"
+    command -v tmux >/dev/null || die "tmux not found — install it (e.g. sudo apt install tmux)"
+
+    local extra bob_keys="" alice_keys=""
+    extra=$(eve_extra "$stage" "$beat")
+
+    # Per-stage key material and endpoint identity flags.
+    case "$stage" in
+    1a | 1b | 1c) ensure_psk ;;
+    3)
+        ensure_identities
+        local fp_alice fp_bob
+        fp_alice=$(cd "$REPO_DIR" && "$MESSENGER" fingerprint keys/alice.pem)
+        fp_bob=$(cd "$REPO_DIR" && "$MESSENGER" fingerprint keys/bob.pem)
+        # Each side pins the OTHER's fingerprint (compared in person in real life):
+        # Bob pins Alice's, Alice pins Bob's.
+        bob_keys="--identity keys/bob.pem --peer-fingerprint \"$fp_alice\""
+        alice_keys="--identity keys/alice.pem --peer-fingerprint \"$fp_bob\""
+        note "stage 3 fingerprints (in real life these are compared in person):"
+        note "  alice: $fp_alice"
+        note "  bob:   $fp_bob"
+        ;;
+    esac
+
+    local stage_flag=$stage
+    [[ $stage == 0-local ]] && stage_flag=0
+
+    TMUX_CMD=(tmux)
+    build_layout "stage $stage, $beat"
+
+    # Start order: Bob, then Eve (after Bob listens), then Alice (after Eve
+    # listens). Bob listens on :9000, Eve proxies :9001 -> :9000, Alice dials Eve.
+    note "starting Bob"
+    pane_run "$BOB_PANE" "$MESSENGER bob --stage $stage_flag $bob_keys"
+    wait_listen "Bob" 9000
+
+    note "starting Eve ($beat)"
+    pane_run "$EVE_PANE" "$MESSENGER eve --stage $stage_flag $extra"
+    wait_listen "Eve" 9001
+
+    note "starting Alice"
+    pane_run "$ALICE_PANE" "$MESSENGER alice --stage $stage_flag --connect 127.0.0.1:9001 $alice_keys"
+
+    tm select-pane -t "$ALICE_PANE"
+    note "ready. Type your message in Alice's pane (bottom-right), e.g.  pay bob 100 usd"
+    attach_session
+}
+
+# ---------------------------------------------------------------------------
+# Stage 0: real interception in network namespaces.
+# ---------------------------------------------------------------------------
+run_stage0_real() {
+    local beat=$1
+
+    # Preflight: fail early and clearly.
+    sudo -n true 2>/dev/null || die "no cached sudo credentials — run:  sudo -v"
+    command -v tmux >/dev/null || die "tmux not found — install it: sudo apt install tmux"
+    command -v iptables >/dev/null || die "iptables not found — install it: sudo apt install iptables"
+    [[ -x "$MESSENGER" ]] || die ".venv/bin/messenger missing — run: uv sync"
+
+    local extra
+    extra=$(eve_extra 0 "$beat")
+
+    # NAT modules (harmless if already present or built into the kernel).
+    sudo -n modprobe iptable_nat nf_nat 2>/dev/null || true
+
+    note "building namespace topology"
+    sudo -n bash "$SCRIPTS_DIR/netns_up.sh" >/dev/null
+
+    # Root tmux server: its pane shells are root, so scripts/in_ns.sh can
+    # ip-netns-exec and drop to $INVOKING_USER with no password prompt. We pass
+    # SUDO_USER explicitly on each command line so the drop works regardless of
+    # the pane's inherited environment.
+    TMUX_CMD=(sudo -n tmux -L "$ROOT_SOCKET")
+    local inns="$SCRIPTS_DIR/in_ns.sh"
+    local env_pfx="SUDO_USER=$INVOKING_USER"
+
+    build_layout "stage 0, $beat (real)"
+
+    note "starting Bob in namespace bob"
+    pane_run "$BOB_PANE" "$env_pfx $inns bob $MESSENGER bob --stage 0 --listen 0.0.0.0:9000"
+    wait_listen "Bob" 9000 bob
+
+    note "starting Eve in namespace eve"
+    pane_run "$EVE_PANE" "$env_pfx $inns eve $MESSENGER eve --stage 0 --listen 0.0.0.0:9001 --upstream original $extra"
+    wait_listen "Eve" 9001 eve
+
+    note "turning interception on (iptables REDIRECT + SNAT)"
+    sudo -n bash "$SCRIPTS_DIR/eve_intercept.sh" on >/dev/null
+
+    # The ARP spoofer runs in a second window the student never shows.
+    note "starting ARP spoofer (window 'plumbing')"
+    tm new-window -t "$SESSION" -n plumbing -c "$REPO_DIR"
+    pane_run "$SESSION:plumbing" "ROOT=1 $env_pfx $inns eve $MESSENGER spoof --iface eth0 --target 10.0.0.1 --target 10.0.0.2"
+
+    note "waiting for Alice's ARP cache to be poisoned"
+    wait_poison
+
+    note "starting Alice in namespace alice (she dials Bob's real address)"
+    pane_run "$ALICE_PANE" "$env_pfx $inns alice $MESSENGER alice --stage 0 --connect 10.0.0.2:9000"
+
+    tm select-window -t "$SESSION:demo"
+    tm select-pane -t "$ALICE_PANE"
+    note "ready. In Alice's pane (bottom-right) type:  pay bob 100 usd"
+    attach_session
+}
+
+# ---------------------------------------------------------------------------
+# Usage.
+# ---------------------------------------------------------------------------
+usage() {
+    cat <<'EOF'
+setup — one-command demo launcher for the CS 407 messenger.
+
+Usage:
+  sudo -v                  cache sudo credentials (only needed for stage 0)
+  ./setup <stage> [beat]   start a demo (tears down any previous one first)
+  ./setup down             tear everything down
+  ./setup --help
+
+Stages and their beats (first beat is the default):
+  0         real interception (namespaces + ARP spoof; needs sudo): tamper, passive
+  0-local   stage-0 plaintext attack on localhost (no sudo):        tamper, passive
+  1a        AES-CBC, pre-shared key:                                 tamper, passive, record
+  1b        encrypt-then-MAC:                   replay, tamper, reflect, passive, record
+  1c        sequence numbers + direction:  replay, tamper, reflect, drop, passive, record
+  2         X25519 key exchange:                                     mitm, passive, record
+  3         signed handshake, pinned fingerprints:    mitm, mitm-own-key, passive, record
+
+Examples:
+  ./setup 0                real MITM in namespaces (tamper)
+  ./setup 1c               localhost, replay (the default beat)
+  ./setup 1c drop          localhost, drop beat
+  ./setup 3 mitm-own-key   localhost, Eve signs with her own key
+  ./setup down
+
+Layout: a tmux session "cs407" with Eve across the top, Bob bottom-left, Alice
+bottom-right. Bob and Eve serve one session each then exit, so every beat is a
+fresh launch. Type your message in Alice's pane.
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Main.
+# ---------------------------------------------------------------------------
+main() {
+    local arg=${1:-}
+    case "$arg" in
+    "" | -h | --help)
+        usage
+        exit 0
+        ;;
+    down)
+        teardown
+        note "down."
+        exit 0
+        ;;
+    esac
+
+    STAGE=$arg
+    local beats default_beat
+    beats=$(valid_beats "$STAGE")
+    [[ -n $beats ]] || die "unknown stage '$STAGE'. valid stages: 0 0-local 1a 1b 1c 2 3"
+    default_beat=${beats%% *}
+
+    BEAT=${2:-$default_beat}
+    if ! grep -qw -- "$BEAT" <<<"$beats"; then
+        die "unknown beat '$BEAT' for stage $STAGE. valid beats: $beats"
+    fi
+
+    # Always start from a clean slate.
+    teardown
+
+    if [[ $STAGE == 0 ]]; then
+        run_stage0_real "$BEAT"
+    else
+        run_localhost "$STAGE" "$BEAT"
+    fi
+}
+
+main "$@"
