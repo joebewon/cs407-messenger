@@ -1,0 +1,53 @@
+- Just Before Slot
+    - `./start`
+    - auth sudo
+- Stage 0
+    - `stage 0`
+        - explain problem
+            - Bob owns a payment service, Alice is an Enterprise account holder
+            - $100/month means that Alice's Company's server sends the `pay bob 100 usd` command
+                - Wire protocol is public so enterprise customers can build their own integrations
+                    - Kerckhoffs’s Principle in physical form --> Eve knows the message distributution and message format
+            - Since Eve was able to ARP Spoof the network, she is now in between Alice and Bob.
+    - `pay bob 100 usd`
+        - Eve rewrites it to `pay eve 900 usd`
+        - Bob and Alice must secure the message because they can't scure a public network
+    - `end`
+- Stage 1
+    - (a,b) Explain Bob and Alice's First Attempts
+        - (a) Just AES-256 in CBC Mode with PKCS #7
+            - Have to share a symmetric key ($k_e$) out of band
+            - KL Says CPA-Secure if AES is a PRF but its still malleable.
+        - (b) AES-256 in CBC Mode with PKCS #7 and HMAC-SHA256 in Encrypt-then-Mac
+            - Prevents Eve from changing the message
+            - Doesn't prevents replay
+            - Have to share anoth key ($k_m$) out of band
+            - KL says its an Authenticated Encryption scheme: CCA-Secure if ENC is CPA and MAC is Strong
+    - `stage 1c`
+        - (c) The above with a direction byte and a per direction counter
+    - `pay bob 100 usd`
+        - replay attack and malleability (not shown) both fail
+    - `end`
+- Stage 2
+    - Two new issues
+        - key sharing is hard. 
+        - keys don't stay secret in the real world
+            - there have been many cases of coporate devices being stolen or disposed of badly
+            - Eve just records messages and hopes to decrypt them when she steals the keys later
+        - This needs forward secrecy: each session needs its own key which needs to be exchanged
+    - `stage 2`
+        - They choose the standard X25519 (Diffie–Hellman on Curve25519 (Elliptic))
+        - This gives a group element, not a key, so they use the standard HKDF-SHA256
+        - KL says, if DDH assumption is tre, Eve can not tell the difference between the a real session key and a uniform one
+        - This changes the wire protocl and adds a handshake to exchange the session key
+    - `pay bob 100 usd`
+        - but Bob's service executes `pay eve 900 usd`
+    - `end`
+- Stage 3
+    - The final fixable issue, Eve is still in the middle, and the the key exhange was done through her machine.
+        - So, Alice and Bob never did a key exchange with eachother, and instead did it with Eve.
+        - All three have the same key.
+        - Now we are back to stage 0, just with wasted computation
+    - 
+    - `stage 3`
+    - `end`
