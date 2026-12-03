@@ -5,6 +5,7 @@
 #   scripts/console.sh repl     --user NAME --repo DIR --log FILE   run the prompt
 #   scripts/console.sh cleanup  --user NAME --repo DIR              remove a previous run
 #   scripts/console.sh relayout                                     re-apply pane sizes
+#   scripts/console.sh view [log|spoof|toggle]                      switch the LOG pane's view
 #
 # ./start runs this as root inside its own root tmux server (socket "cs407").
 # Every pane of that server is root, so nothing here ever asks for a password;
@@ -32,6 +33,8 @@ SETUP_SOCKET=cs407-root # ./setup's root server (stage 0), cleaned up too
 
 MODE=${1:-}
 shift || true
+VIEW_ARG=""
+if [[ $MODE == view ]]; then VIEW_ARG=${1:-toggle}; shift || true; fi
 DEMO_USER="" REPO_DIR="" LOG_FILE=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -136,8 +139,101 @@ build_layout() {
 PANE_HOLD='st=$?; tmux set-option -p -t "$TMUX_PANE" @exited 1 2>/dev/null; stty -echo 2>/dev/null; printf "\n[exited, status %s]\n" "$st"; exec sleep infinity'
 pane_run() { tm respawn-pane -k -t "$1" -c "$REPO_DIR" "trap : INT; clear; $2; $PANE_HOLD"; }
 
-# Stage 0's ARP spoofer: a hidden window (-d: the student never sees it).
-open_plumbing() { tm new-window -d -t "$SESSION:" -n plumbing -c "$REPO_DIR" "clear; $1"; }
+# Stage 0's ARP spoofer: a hidden window (-d: the student never sees it). Its
+# output is also copied to the spoof file for the LOG pane's spoof view.
+open_plumbing() {
+    local pane
+    pane=$(tm new-window -d -t "$SESSION:" -n plumbing -c "$REPO_DIR" -P -F '#{pane_id}' "clear; $1") || return
+    spoof_capture "$pane"
+}
+
+# ---------------------------------------------------------------------------
+# The LOG pane's two views: "log" (the console's progress, LOG_FILE) and "spoof"
+# (the live ARP spoofer output). The pane runs scripts/logview.sh, which follows
+# the file the state file names and switches on SIGUSR1. ./start creates the
+# state and spoof files and records their paths in the server options
+# @cs407_view and @cs407_spoof. Nothing here ever fails a launch or teardown.
+# ---------------------------------------------------------------------------
+view_opt() { tm show-options -gqv "$1" 2>/dev/null; }
+
+# The LOG pane's title for a view: both names, the active one in reverse video.
+view_title() {
+    if [[ $1 == spoof ]]; then
+        printf '%s' ' log #[reverse] SPOOF #[noreverse] (view / Ctrl-b v)'
+    else
+        printf '%s' '#[reverse] LOG #[noreverse] spoof (view / Ctrl-b v)'
+    fi
+}
+
+# Copy the spoofer pane's output (tmux pipe-pane: the spoofer itself is not
+# touched, so Ctrl-C still reaches only it and it still prints its restore
+# lines in its own pane) to the spoof file, without terminal escapes and CRs.
+# The file starts empty for every new spoofer.
+spoof_capture() {
+    local f q
+    f=$(view_opt @cs407_spoof)
+    [[ -n $f ]] || return 0
+    : >"$f" 2>/dev/null
+    printf -v q '%q' "$f"
+    tm pipe-pane -t "$1" "exec sed -u -e 's/\x1b\[[0-9;?]*[A-Za-z]//g' -e 's/\r\$//' >>$q" 2>/dev/null
+    view_refresh spoof
+    return 0
+}
+
+# Note in the spoof file that the spoofer is gone (after `net down` / exit).
+spoof_stopped() {
+    local f
+    f=$(view_opt @cs407_spoof)
+    [[ -n $f && -e $f ]] || return 0
+    echo "-- no ARP spoofer running (network down: 'net down' or exit) --" >>"$f" 2>/dev/null
+    return 0
+}
+
+# Restart the LOG pane's viewer if it currently shows view WHICH (or any view
+# if WHICH is empty): it re-reads the state file and starts a fresh tail.
+view_refresh() {
+    local state lp pid
+    state=$(view_opt @cs407_view)
+    [[ -n $state ]] || return 0
+    [[ -z ${1:-} || $(cat "$state" 2>/dev/null) == "$1" ]] || return 0
+    lp=$(pane_by_role log)
+    [[ -n $lp ]] || return 0
+    pid=$(tm display-message -p -t "$lp" '#{pane_pid}' 2>/dev/null)
+    [[ -n $pid ]] && kill -USR1 "$pid" 2>/dev/null
+    return 0
+}
+
+# view [log|spoof|toggle|init]: switch the LOG pane's view (init: only set the
+# title and state, used by ./start before the viewer runs).
+cmd_view() {
+    local want=${1:-toggle} state cur lp
+    if [[ $# -gt 1 || ! $want =~ ^(log|spoof|toggle|init)$ ]]; then
+        err "usage: view [log|spoof]   (no argument: toggle)"
+        return 1
+    fi
+    state=$(view_opt @cs407_view)
+    lp=$(pane_by_role log)
+    if [[ -z $state || -z $lp ]]; then
+        err "the LOG pane views are not available"
+        return 1
+    fi
+    cur=$(cat "$state" 2>/dev/null)
+    [[ $cur == spoof ]] || cur=log
+    case "$want" in
+    toggle) if [[ $cur == spoof ]]; then want=log; else want=spoof; fi ;;
+    init) want=log ;;
+    esac
+    printf '%s\n' "$want" >"$state"
+    tm set-option -p -t "$lp" @title "$(view_title "$want")" 2>/dev/null
+    [[ ${1:-} == init ]] && return 0
+    view_refresh
+    if [[ $want == spoof ]]; then
+        say "LOG pane: spoof view (live ARP spoofer output); 'view' switches back."
+    else
+        say "LOG pane: log view."
+    fi
+    return 0
+}
 
 # shellcheck source=scripts/demo_lib.sh
 source "$SCRIPTS_DIR/demo_lib.sh"
@@ -308,6 +404,7 @@ network_ensure() {
 network_down() {
     stop_spoofer tm
     tm kill-window -t "$SESSION:plumbing" 2>/dev/null || true
+    spoof_stopped
     log "removing Eve's iptables rules, the namespaces and the bridge"
     stage0_net_down
 }
@@ -336,7 +433,8 @@ cleanup_previous() {
         stage0_net_down
     fi
     # Log files of earlier consoles (./start makes a new one each time).
-    find /tmp -maxdepth 1 -name 'cs407-console.*.log' -user 0 -delete 2>/dev/null
+    find /tmp -maxdepth 1 \( -name 'cs407-console.*.log' -o -name 'cs407-spoof.*.log' \
+        -o -name 'cs407-view.*' \) -user 0 -delete 2>/dev/null
     return 0
 }
 
@@ -476,6 +574,7 @@ commands:
   end                   stop the running stage (the stage-0 network stays up)
   net down              tear the stage-0 network down (only when no stage runs)
   clear                 clear this pane and the LOG pane
+  view [log|spoof]      LOG pane: progress log or live ARP spoofer (no arg: toggle; also Ctrl-b v)
   exit | quit | Ctrl-D  end, tear the network down, back to your terminal
   help                  this list
 
@@ -507,6 +606,10 @@ cmd_exit() {
     fi
     say "bye."
     [[ -n $LOG_FILE ]] && rm -f "$LOG_FILE"
+    local f
+    for f in "$(view_opt @cs407_view)" "$(view_opt @cs407_spoof)"; do
+        [[ -n $f ]] && rm -f "$f"
+    done
     tm kill-server   # ends this pane too; ./start's attach then returns
     exit 0
 }
@@ -554,6 +657,7 @@ repl() {
         end) end_stage ;;
         net) cmd_net "${words[@]:1}" ;;
         clear) cmd_clear ;;
+        view) cmd_view "${words[@]:1}" ;;
         exit | quit) cmd_exit ;;
         help | '?') cmd_help ;;
         *) err "unknown command '${words[0]}'. type 'help' for the list." ;;
@@ -565,8 +669,9 @@ case "$MODE" in
 repl) repl ;;
 cleanup) cleanup_previous ;;
 relayout) relayout ;;
+view) cmd_view "$VIEW_ARG" ;;
 *)
-    echo "usage: $0 repl|cleanup|relayout --user NAME --repo DIR [--log FILE]   (started by ./start)" >&2
+    echo "usage: $0 repl|cleanup|relayout|view --user NAME --repo DIR [--log FILE]   (started by ./start)" >&2
     exit 2
     ;;
 esac

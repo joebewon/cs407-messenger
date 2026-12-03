@@ -66,8 +66,20 @@ details.
 | `end` | stop the running stage (the three actors); the stage-0 network, including the spoofer, **stays up** for the next stage |
 | `net down` | tear the stage-0 network down (namespaces, iptables rules, spoofer). Only when no stage is running |
 | `clear` | clear the CONTROL and LOG panes |
+| `view [log\|spoof]` | switch the LOG pane between the progress log and the live ARP spoofer output (no argument: toggle) |
 | `exit` (or `quit`, or Ctrl-D) | `end`, tear the network down, close the console, back to your terminal |
 | `help` | list the commands, stages and beats |
+
+The LOG pane has two views: **log** (the progress above, the default) and
+**spoof** (the live output of the ARP spoofer from the hidden window, one
+`eve: told 10.0.0.1 that 10.0.0.2 is at ...` line per poisoning). Its title
+shows both names, the active one highlighted (`LOG spoof` / `log SPOOF`).
+Switch with `view` (toggle), `view log` or `view spoof` at the prompt, or with
+Ctrl-b then `v` from any pane. Before the first stage (or after `net down`) the
+spoof view says that no ARP spoofer is running, and fills in once the network
+comes up. `clear` clears whichever view is shown and keeps it. (Clicking the
+LOG title does not toggle it: tmux reports no mouse event for the top title
+line.)
 
 Every stage needs an explicit `end` before the next `stage`, also one that
 failed to start: `stage` never tears a running stage down for you. `end` leaves
