@@ -5,7 +5,7 @@
 #   scripts/console.sh repl     --user NAME --repo DIR --log FILE   run the prompt
 #   scripts/console.sh cleanup  --user NAME --repo DIR              remove a previous run
 #   scripts/console.sh relayout                                     re-apply pane sizes
-#   scripts/console.sh view [log|spoof|toggle]                      switch the LOG pane's view
+#   scripts/console.sh view [log|spoof|rec|toggle|rectoggle]        switch the LOG pane's view
 #
 # ./start runs this as root inside its own root tmux server (socket "cs407").
 # Every pane of that server is root, so nothing here ever asks for a password;
@@ -148,21 +148,39 @@ open_plumbing() {
 }
 
 # ---------------------------------------------------------------------------
-# The LOG pane's two views: "log" (the console's progress, LOG_FILE) and "spoof"
-# (the live ARP spoofer output). The pane runs scripts/logview.sh, which follows
-# the file the state file names and switches on SIGUSR1. ./start creates the
-# state and spoof files and records their paths in the server options
-# @cs407_view and @cs407_spoof. Nothing here ever fails a launch or teardown.
+# The LOG pane's three views: "log" (the console's progress, LOG_FILE), "spoof"
+# (the live ARP spoofer output) and "rec" (Eve's current recording, raw). The
+# pane runs scripts/logview.sh, which follows the file the state file names and
+# switches on SIGUSR1. ./start creates the state and spoof files and records
+# their paths in the server options @cs407_view and @cs407_spoof; a `record`
+# stage sets @cs407_rec (rec_track). Nothing here ever fails a launch or teardown.
 # ---------------------------------------------------------------------------
 view_opt() { tm show-options -gqv "$1" 2>/dev/null; }
 
-# The LOG pane's title for a view: both names, the active one in reverse video.
+# The LOG pane's title for a view: all three names, the active one in reverse video.
 view_title() {
-    if [[ $1 == spoof ]]; then
-        printf '%s' ' log #[reverse] SPOOF #[noreverse] (view / Ctrl-b v)'
-    else
-        printf '%s' '#[reverse] LOG #[noreverse] spoof (view / Ctrl-b v)'
-    fi
+    case "$1" in
+    spoof) printf '%s' ' log #[reverse] SPOOF #[noreverse] rec (view / Ctrl-b v, j)' ;;
+    rec) printf '%s' ' log spoof #[reverse] REC #[noreverse] (view / Ctrl-b v, j)' ;;
+    *) printf '%s' '#[reverse] LOG #[noreverse] spoof rec (view / Ctrl-b v, j)' ;;
+    esac
+}
+
+# After a stage with Eve's --record has started: point the rec view at that
+# recording (its path as demo_lib.sh's eve_extra passes it, relative to the
+# repo, where Alice/Bob/Eve run, made absolute) and show it afresh if it is the
+# view on screen. Eve writes the header line when she starts, so the file
+# exists by now; the viewer copes if it does not.
+rec_track() {
+    local stage=$1 beat=$2 extra rel abs
+    extra=$(eve_extra "$stage" "$beat" 2>/dev/null) || return 0
+    [[ $extra =~ --record\ ([^ ]+) ]] || return 0
+    rel=${BASH_REMATCH[1]}
+    if [[ $rel == /* ]]; then abs=$rel; else abs="$REPO_DIR/$rel"; fi
+    tm set-option -g @cs407_rec "$abs" 2>/dev/null
+    tm set-option -g @cs407_rec_note "stage $stage $beat, started $(date +%H:%M:%S)" 2>/dev/null
+    view_refresh rec
+    return 0
 }
 
 # Copy the spoofer pane's output (tmux pipe-pane: the spoofer itself is not
@@ -203,12 +221,14 @@ view_refresh() {
     return 0
 }
 
-# view [log|spoof|toggle|init]: switch the LOG pane's view (init: only set the
-# title and state, used by ./start before the viewer runs).
+# view [log|spoof|rec|toggle|rectoggle|init]: switch the LOG pane's view.
+# toggle (plain `view`, Ctrl-b v): log -> spoof, spoof or rec -> log.
+# rectoggle (Ctrl-b j): rec -> log, log or spoof -> rec.
+# init: only set the title and state, used by ./start before the viewer runs.
 cmd_view() {
     local want=${1:-toggle} state cur lp
-    if [[ $# -gt 1 || ! $want =~ ^(log|spoof|toggle|init)$ ]]; then
-        err "usage: view [log|spoof]   (no argument: toggle)"
+    if [[ $# -gt 1 || ! $want =~ ^(log|spoof|rec|toggle|rectoggle|init)$ ]]; then
+        err "usage: view [log|spoof|rec]   (no argument: toggle log/spoof)"
         return 1
     fi
     state=$(view_opt @cs407_view)
@@ -218,9 +238,10 @@ cmd_view() {
         return 1
     fi
     cur=$(cat "$state" 2>/dev/null)
-    [[ $cur == spoof ]] || cur=log
+    [[ $cur == spoof || $cur == rec ]] || cur=log
     case "$want" in
-    toggle) if [[ $cur == spoof ]]; then want=log; else want=spoof; fi ;;
+    toggle) if [[ $cur == log ]]; then want=spoof; else want=log; fi ;;
+    rectoggle) if [[ $cur == rec ]]; then want=log; else want=rec; fi ;;
     init) want=log ;;
     esac
     printf '%s\n' "$want" >"$state"
@@ -229,6 +250,8 @@ cmd_view() {
     view_refresh
     if [[ $want == spoof ]]; then
         say "LOG pane: spoof view (live ARP spoofer output); 'view' switches back."
+    elif [[ $want == rec ]]; then
+        say "LOG pane: rec view (Eve's recording, as on disk); 'view' switches back."
     else
         say "LOG pane: log view."
     fi
@@ -518,6 +541,7 @@ cmd_stage() {
     LAST_ERROR=""
     CUR_STAGE=$stage CUR_BEAT=$beat CUR_FAILED=""
     if [[ $rc -eq 0 ]]; then
+        rec_track "$stage" "$beat"
         log "stage $stage ($beat) is up."
         say "stage $stage ($beat) running — type in ALICE, e.g. pay bob 100 usd; click here (or Ctrl-b ↑) and type 'end' when done"
         show_wire "$stage"
@@ -574,7 +598,8 @@ commands:
   end                   stop the running stage (the stage-0 network stays up)
   net down              tear the stage-0 network down (only when no stage runs)
   clear                 clear this pane and the LOG pane
-  view [log|spoof]      LOG pane: progress log or live ARP spoofer (no arg: toggle; also Ctrl-b v)
+  view [log|spoof|rec]  LOG pane: progress log, live ARP spoofer, or Eve's recording
+                        (no arg: toggle log/spoof, also Ctrl-b v; Ctrl-b j: rec/log)
   exit | quit | Ctrl-D  end, tear the network down, back to your terminal
   help                  this list
 

@@ -106,11 +106,14 @@ root_main() {
     log_pane=$("${t[@]}" split-window -h -d -l 25% -t "$SESSION:demo" -c "$REPO_DIR" -P -F '#{pane_id}' "$logview")
     "${t[@]}" set-option -p -t "$log_pane" @title "LOG" >/dev/null
     "${t[@]}" set-option -p -t "$log_pane" @role log >/dev/null
-    # LOG / spoof view switch: console `view`, or Ctrl-b v (this server only).
+    # LOG view switch: console `view`, or Ctrl-b v (log / spoof) and Ctrl-b j
+    # (rec / log), bound in this server only. The rec view's file (@cs407_rec)
+    # is set by the console when a stage with the `record` beat starts.
     "${t[@]}" set-option -g @cs407_view "$viewstate" >/dev/null
     "${t[@]}" set-option -g @cs407_spoof "$spool" >/dev/null
     bash "$CONSOLE" view init >/dev/null 2>&1 || true
     "${t[@]}" bind-key v run-shell -b "bash $q_console view toggle >/dev/null 2>&1 || true" >/dev/null
+    "${t[@]}" bind-key j run-shell -b "bash $q_console view rectoggle >/dev/null 2>&1 || true" >/dev/null
     "${t[@]}" set-hook -g window-resized "run-shell -b 'bash $q_console relayout >/dev/null 2>&1 || true'" >/dev/null
     bash "$CONSOLE" relayout
     # No accidental pane/window kills mid-demo (use `end` / `exit` instead).

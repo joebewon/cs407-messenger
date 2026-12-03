@@ -66,20 +66,31 @@ details.
 | `end` | stop the running stage (the three actors); the stage-0 network, including the spoofer, **stays up** for the next stage |
 | `net down` | tear the stage-0 network down (namespaces, iptables rules, spoofer). Only when no stage is running |
 | `clear` | clear the CONTROL and LOG panes |
-| `view [log\|spoof]` | switch the LOG pane between the progress log and the live ARP spoofer output (no argument: toggle) |
+| `view [log\|spoof\|rec]` | switch the LOG pane between the progress log, the live ARP spoofer output and Eve's current recording (no argument: toggle log/spoof; from rec, back to log) |
 | `exit` (or `quit`, or Ctrl-D) | `end`, tear the network down, close the console, back to your terminal |
 | `help` | list the commands, stages and beats |
 
-The LOG pane has two views: **log** (the progress above, the default) and
-**spoof** (the live output of the ARP spoofer from the hidden window, one
-`eve: told 10.0.0.1 that 10.0.0.2 is at ...` line per poisoning). Its title
-shows both names, the active one highlighted (`LOG spoof` / `log SPOOF`).
-Switch with `view` (toggle), `view log` or `view spoof` at the prompt, or with
-Ctrl-b then `v` from any pane. Before the first stage (or after `net down`) the
+The LOG pane has three views:
+
+| View | Shows | Switch to it |
+|---|---|---|
+| **log** (default) | the progress above | `view log`; `view` from spoof or rec; Ctrl-b `v` from spoof; Ctrl-b `j` from rec |
+| **spoof** | the live output of the ARP spoofer from the hidden window, one `eve: told 10.0.0.1 that 10.0.0.2 is at ...` line per poisoning | `view spoof`; `view` or Ctrl-b `v` from log |
+| **rec** | Eve's recording from the last stage run with the `record` beat, exactly as on disk: a first line naming the file (`== <repo>/recordings/<stage>.jsonl (stage 1c record, started HH:MM:SS) ==`), then the `{"stage": ...}` header and one `{"dir": ..., "body": "<hex>"}` line per frame as Eve writes it | `view rec`; Ctrl-b `j` from log or spoof |
+
+Its title shows all three names, the active one highlighted (`LOG spoof rec` /
+`log SPOOF rec` / `log spoof REC`). `view` with no argument still toggles log
+and spoof (and goes from rec to log); Ctrl-b `v` does the same from any pane, and
+Ctrl-b `j` toggles rec and log. Before the first stage (or after `net down`) the
 spoof view says that no ARP spoofer is running, and fills in once the network
-comes up. `clear` clears whichever view is shown and keeps it. (Clicking the
-LOG title does not toggle it: tmux reports no mouse event for the top title
-line.)
+comes up. Until a stage with the `record` beat has started in this console, the
+rec view says `no recording active (run a stage with the 'record' beat, e.g.
+stage 1c record)`; once one has, it follows that file (`recordings/1c.jsonl`
+for both `stage 1c record` and `stage 1c-local record`) and keeps showing it
+after `end`, until the next `record` stage switches it to that stage's file.
+Long hex lines wrap in the narrow pane. `clear` clears whichever view is shown
+and keeps it. (Clicking the LOG title does not toggle it: tmux reports no mouse
+event for the top title line.)
 
 Every stage needs an explicit `end` before the next `stage`, also one that
 failed to start: `stage` never tears a running stage down for you. `end` leaves
