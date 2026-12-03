@@ -59,10 +59,11 @@ user_prefix() {
 # ---------------------------------------------------------------------------
 # Stage / beat tables.
 # ---------------------------------------------------------------------------
-# Valid beats per stage (first listed is the default).
+# Valid beats per stage (first listed is the default). A "-local" suffix selects
+# the localhost fallback of a stage; it has the same beats as the base stage.
 valid_beats() {
-    case "$1" in
-    0 | 0-local) echo "tamper passive" ;;
+    case "${1%-local}" in
+    0) echo "tamper passive" ;;
     1a) echo "tamper passive record" ;;
     1b) echo "replay tamper reflect passive record" ;;
     1c) echo "replay tamper reflect drop passive record" ;;
@@ -72,14 +73,17 @@ valid_beats() {
     esac
 }
 
+# True if a stage code names a localhost (-local) stage.
+is_local_stage() { [[ ${1:-} == *-local ]]; }
+
 # Build Eve's mode-specific arguments for a (stage, beat). Echoes the argument
 # string; the caller prepends listen/upstream/stage.
 eve_extra() {
-    local stage=$1 beat=$2 rec_stage=${1#0-local}
+    local stage=$1 beat=$2 rec_stage=${1%-local}
     case "$beat" in
     passive) echo "--mode passive" ;;
     tamper)
-        if [[ $stage == 0 || $stage == 0-local ]]; then
+        if [[ ${stage%-local} == 0 ]]; then
             echo "--mode tamper --replace bob eve --replace 100 900"
         else
             # IV-flip tamper for the AES-CBC stages.
@@ -90,7 +94,7 @@ eve_extra() {
     reflect) echo "--mode reflect" ;;
     drop) echo "--mode drop --drop 2" ;;
     mitm)
-        if [[ $stage == 2 ]]; then
+        if [[ ${stage%-local} == 2 ]]; then
             echo "--mode mitm --replace bob eve --replace 100 900"
         else
             echo "--mode mitm"
@@ -183,16 +187,15 @@ stage0_net_down() {
 }
 
 # ---------------------------------------------------------------------------
-# Launch a localhost stage (0-local, 1a, 1b, 1c, 2, 3).
-# Bob listens on :9000, Eve proxies :9001 -> :9000, Alice dials Eve.
+# Per-stage key material and endpoint identity flags, shared by the real and
+# the localhost launch paths. Sets BOB_KEYS and ALICE_KEYS (the extra flags
+# Bob and Alice need) and generates any missing key files, owned by the demo
+# user. The stage may carry a "-local" suffix; the key material is the same.
 # ---------------------------------------------------------------------------
-launch_localhost() {
-    local stage=$1 beat=$2
-    local extra run bob_keys="" alice_keys=""
-    extra=$(eve_extra "$stage" "$beat")
-    run=$(user_prefix)
-
-    # Per-stage key material and endpoint identity flags.
+BOB_KEYS="" ALICE_KEYS=""
+stage_keys() {
+    local stage=${1%-local}
+    BOB_KEYS="" ALICE_KEYS=""
     case "$stage" in
     1a | 1b | 1c) ensure_psk ;;
     3)
@@ -202,21 +205,33 @@ launch_localhost() {
         fp_bob=$(cd "$REPO_DIR" && as_user "$MESSENGER" fingerprint keys/bob.pem)
         # Each side pins the OTHER's fingerprint (compared in person in real life):
         # Bob pins Alice's, Alice pins Bob's.
-        bob_keys="--identity keys/bob.pem --peer-fingerprint \"$fp_alice\""
-        alice_keys="--identity keys/alice.pem --peer-fingerprint \"$fp_bob\""
+        BOB_KEYS="--identity keys/bob.pem --peer-fingerprint \"$fp_alice\""
+        ALICE_KEYS="--identity keys/alice.pem --peer-fingerprint \"$fp_bob\""
         note "stage 3 fingerprints (in real life these are compared in person):"
         note "  alice: $fp_alice"
         note "  bob:   $fp_bob"
         ;;
     esac
+}
 
-    local stage_flag=$stage
-    [[ $stage == 0-local ]] && stage_flag=0
+# ---------------------------------------------------------------------------
+# Launch a localhost stage (0-local, 1a-local ... 3-local, and 1a..3 under
+# ./setup). Bob listens on 127.0.0.1:9000, Eve proxies :9001 -> :9000, Alice
+# dials Eve. Runs in the root namespace, so it is independent of the stage-0
+# network (which lives inside namespaces) and works whether or not it is up.
+# ---------------------------------------------------------------------------
+launch_localhost() {
+    local stage=$1 beat=$2
+    local extra run stage_flag=${1%-local}
+    extra=$(eve_extra "$stage" "$beat")
+    run=$(user_prefix)
 
-    build_layout "stage $stage, $beat"
+    stage_keys "$stage"
+
+    build_layout "stage $stage, $beat (local)"
 
     note "starting Bob"
-    pane_run "$BOB_PANE" "$run$MESSENGER bob --stage $stage_flag $bob_keys"
+    pane_run "$BOB_PANE" "$run$MESSENGER bob --stage $stage_flag $BOB_KEYS"
     wait_listen "Bob" 9000 "" "$BOB_PANE"
 
     note "starting Eve ($beat)"
@@ -224,48 +239,91 @@ launch_localhost() {
     wait_listen "Eve" 9001 "" "$EVE_PANE"
 
     note "starting Alice"
-    pane_run "$ALICE_PANE" "$run$MESSENGER alice --stage $stage_flag --connect 127.0.0.1:9001 $alice_keys"
+    pane_run "$ALICE_PANE" "$run$MESSENGER alice --stage $stage_flag --connect 127.0.0.1:9001 $ALICE_KEYS"
 }
 
 # ---------------------------------------------------------------------------
-# Launch stage 0 for real: network namespaces, ARP spoof, iptables steering.
-# The panes must be root (scripts/in_ns.sh needs it); in_ns.sh drops Alice,
-# Bob and Eve's proxy to $DEMO_USER, passed explicitly as SUDO_USER.
+# Stage-0 network plumbing: namespaces + bridge, Eve's iptables steering and
+# the ARP spoofer. These bring the shared network up and keep it up; the three
+# actors are launched separately (launch_real_actors) so that consecutive
+# stages can reuse one network.
 # ---------------------------------------------------------------------------
-launch_stage0() {
-    local beat=$1
-    local extra
-    extra=$(eve_extra 0 "$beat")
+# The ARP spoofer runs as root in a hidden window the student never shows. It
+# re-advertises Eve's MAC for 10.0.0.1 and 10.0.0.2 once a second.
+start_spoofer() {
+    local inns="$SCRIPTS_DIR/in_ns.sh" env_pfx="SUDO_USER=$DEMO_USER"
+    open_plumbing "ROOT=1 $env_pfx $inns eve $MESSENGER spoof --iface eth0 --target 10.0.0.1 --target 10.0.0.2"
+}
 
+# Build the namespaces + bridge, turn interception on and start the spoofer,
+# then wait for Alice's cache to be poisoned. Idempotent only in that
+# netns_up.sh rebuilds from a clean slate; callers bring this up once.
+network_up() {
     # NAT modules (harmless if already present or built into the kernel).
     as_root modprobe iptable_nat nf_nat 2>/dev/null || true
 
-    note "building namespace topology"
+    note "building namespace topology (alice/bob/eve on $BRIDGE)"
     as_root bash "$SCRIPTS_DIR/netns_up.sh" >/dev/null
-
-    local inns="$SCRIPTS_DIR/in_ns.sh"
-    local env_pfx="SUDO_USER=$DEMO_USER"
-
-    build_layout "stage 0, $beat (real)"
-
-    note "starting Bob in namespace bob"
-    pane_run "$BOB_PANE" "$env_pfx $inns bob $MESSENGER bob --stage 0 --listen 0.0.0.0:9000"
-    wait_listen "Bob" 9000 bob "$BOB_PANE"
-
-    note "starting Eve in namespace eve"
-    pane_run "$EVE_PANE" "$env_pfx $inns eve $MESSENGER eve --stage 0 --listen 0.0.0.0:9001 --upstream original $extra"
-    wait_listen "Eve" 9001 eve "$EVE_PANE"
 
     note "turning interception on (iptables REDIRECT + SNAT)"
     as_root bash "$SCRIPTS_DIR/eve_intercept.sh" on >/dev/null
 
-    # The ARP spoofer runs as root in a window the student never shows.
     note "starting ARP spoofer (window 'plumbing')"
-    open_plumbing "ROOT=1 $env_pfx $inns eve $MESSENGER spoof --iface eth0 --target 10.0.0.1 --target 10.0.0.2"
+    start_spoofer
 
     note "waiting for Alice's ARP cache to be poisoned"
     wait_poison
+    note "Alice's cache now points 10.0.0.2 at Eve ($EVE_MAC); network is up"
+}
 
-    note "starting Alice in namespace alice (she dials Bob's real address)"
-    pane_run "$ALICE_PANE" "$env_pfx $inns alice $MESSENGER alice --stage 0 --connect 10.0.0.2:9000"
+# ---------------------------------------------------------------------------
+# Start the three actors over the REAL path, inside the stage-0 namespaces.
+# The network must already be up and the layout already built (ALICE/EVE/BOB
+# panes); key material (BOB_KEYS/ALICE_KEYS) must already be set by stage_keys.
+# The panes must be root (scripts/in_ns.sh needs it); in_ns.sh drops Alice,
+# Bob and Eve's proxy to $DEMO_USER, passed explicitly as SUDO_USER, with the
+# repo as cwd so keys/ and recordings/ resolve and belong to the user.
+# ---------------------------------------------------------------------------
+start_real_actors() {
+    local stage=$1 beat=$2
+    local extra inns="$SCRIPTS_DIR/in_ns.sh" env_pfx="SUDO_USER=$DEMO_USER"
+    local stage_flag=${1%-local}
+    extra=$(eve_extra "$stage" "$beat")
+
+    note "starting Bob in namespace bob (0.0.0.0:9000)"
+    pane_run "$BOB_PANE" "$env_pfx $inns bob $MESSENGER bob --stage $stage_flag --listen 0.0.0.0:9000 $BOB_KEYS"
+    wait_listen "Bob" 9000 bob "$BOB_PANE"
+
+    note "starting Eve in namespace eve (0.0.0.0:9001, --upstream original, $beat)"
+    pane_run "$EVE_PANE" "$env_pfx $inns eve $MESSENGER eve --stage $stage_flag --listen 0.0.0.0:9001 --upstream original $extra"
+    wait_listen "Eve" 9001 eve "$EVE_PANE"
+
+    note "starting Alice in namespace alice (she dials Bob's real address 10.0.0.2:9000)"
+    pane_run "$ALICE_PANE" "$env_pfx $inns alice $MESSENGER alice --stage $stage_flag --connect 10.0.0.2:9000 $ALICE_KEYS"
+}
+
+# ---------------------------------------------------------------------------
+# Launch a real stage for the console (./start): the network is already up
+# (network_up on the first stage, or the reuse/verify path on later ones), so
+# we only build the layout and start the actors in it.
+# ---------------------------------------------------------------------------
+launch_real_actors() {
+    local stage=$1 beat=$2
+    stage_keys "$stage"
+    build_layout "stage $stage, $beat (real)"
+    start_real_actors "$stage" "$beat"
+}
+
+# ---------------------------------------------------------------------------
+# Stage 0 for ./setup: build the layout (which creates the tmux session the
+# spoofer's hidden window lives in), bring the network up fresh, then start
+# the actors. ./setup tears everything down before and after, so no network
+# is ever reused.
+# ---------------------------------------------------------------------------
+launch_stage0() {
+    local beat=$1
+    stage_keys 0
+    build_layout "stage 0, $beat (real)"
+    network_up
+    start_real_actors 0 "$beat"
 }

@@ -26,7 +26,17 @@ You get two panes: the CONTROL pane with a `cs407>` prompt (left, 3/4 of the
 width) and the LOG pane (right, 1/4). `stage <code>` opens Alice, Eve and Bob
 in a row below them (1/3 of the height), starts them in the right order (Bob,
 then Eve, then Alice, each once the previous one is listening) and puts the
-cursor in Alice's pane, so you can type straight away, e.g. `pay bob 100 usd`:
+cursor in Alice's pane, so you can type straight away, e.g. `pay bob 100 usd`.
+
+**Every stage runs over the real path by default** — the same ARP-spoof-and-
+intercept attack as the "Real interception" section below, in Linux network
+namespaces: Bob listens in namespace `bob` on `10.0.0.2:9000`, Alice dials that
+real address from namespace `alice`, and Eve intercepts in namespace `eve` with
+`--upstream original`. The network (namespaces, bridge, Eve's iptables rules and
+the ARP spoofer) comes up on the **first** stage and then **stays up**: `end`
+stops only the three actors, so the next `stage` reuses the live network. `exit`
+(or `net down`) tears it down. Append `-local` to any code (e.g. `1c-local`) for
+the localhost fallback, which runs the stage on `127.0.0.1` with no namespaces.
 
 ```
 ┌───────────────────────────────────────────────┬──────────────────┐
@@ -52,14 +62,16 @@ details.
 
 | Command | What it does |
 |---|---|
-| `stage <code> [beat]` | start a stage; one at a time: if one is running, it says so and does nothing |
-| `end` | stop the running stage; the control and log panes stay |
+| `stage <code> [beat]` | start a stage; one at a time: if one is running, it says so and does nothing. A real stage brings the network up (or reuses it); a `-local` stage runs on localhost |
+| `end` | stop the running stage (the three actors); the stage-0 network, including the spoofer, **stays up** for the next stage |
+| `net down` | tear the stage-0 network down (namespaces, iptables rules, spoofer). Only when no stage is running |
 | `clear` | clear the CONTROL and LOG panes |
-| `exit` (or `quit`, or Ctrl-D) | `end`, close the console, back to your terminal |
+| `exit` (or `quit`, or Ctrl-D) | `end`, tear the network down, close the console, back to your terminal |
 | `help` | list the commands, stages and beats |
 
 Every stage needs an explicit `end` before the next `stage`, also one that
-failed to start: `stage` never tears a running stage down for you.
+failed to start: `stage` never tears a running stage down for you. `end` leaves
+the network up; use `net down` (no stage running) or `exit` to take it down.
 
 To get back to the control pane: click it, or press Ctrl-b then ↑. Ctrl-C at
 the prompt only clears the line. Bob and Eve serve one session each then exit,
@@ -69,23 +81,32 @@ output and shows `[exited, status N]`. The first beat listed is the default (so
 
 | Stage | What it adds | Beats |
 |---|---|---|
-| `0` | real interception (namespaces + ARP spoof) | `tamper`, `passive` |
-| `0-local` | the stage-0 plaintext attack on localhost | `tamper`, `passive` |
+| `0` | plaintext | `tamper`, `passive` |
 | `1a` | AES-CBC, pre-shared key | `tamper`, `passive`, `record` |
 | `1b` | encrypt-then-MAC | `replay`, `tamper`, `reflect`, `passive`, `record` |
 | `1c` | sequence numbers + direction | `replay`, `tamper`, `reflect`, `drop`, `passive`, `record` |
 | `2` | X25519 key exchange | `mitm`, `passive`, `record` |
 | `3` | signed handshake, pinned fingerprints | `mitm`, `mitm-own-key`, `passive`, `record` |
 
-Examples: `stage 0`, `stage 1c drop`, `stage 3 mitm-own-key`.
+Each code also has a `-local` form (`0-local`, `1a-local`, … `3-local`) with the
+same beats, running the stage on `127.0.0.1` instead of over the namespaces; its
+EVE pane title reads `(local)` rather than `(real)`, and it shows the same wire
+diagram as its base stage. A `-local` stage needs no network and runs whether or
+not the network is up.
 
-`stage 0` is the real attack of the "Real interception" section below: Alice
-dials Bob's real address `10.0.0.2:9000` and Eve hijacks it with ARP spoofing;
-the spoofer runs in a hidden tmux window. `end` stops the spoofer first (it
-re-ARPs, so both caches heal), then Alice/Bob/Eve, then removes Eve's iptables
-rules, the namespaces and the bridge. `stage 3` prints both fingerprints in the
-LOG pane. Missing key material (`keys/psk.bin` for 1a–1c,
-`keys/{alice,bob,eve}.pem` for stage 3) is generated automatically, as you.
+Examples: `stage 0`, `stage 1c drop`, `stage 3 mitm-own-key`, `stage 2-local`.
+
+A real stage is the attack of the "Real interception" section below: Alice dials
+Bob's real address `10.0.0.2:9000` and Eve hijacks it with ARP spoofing; the
+spoofer runs in a hidden tmux window. The network comes up on the first stage
+and stays up: on a later stage the console reports `network already up; reusing
+it` and re-checks that Alice's cache still points `10.0.0.2` at Eve, restarting
+the spoofer if it died. `end` stops only Alice/Bob/Eve and leaves the network
+(and spoofer) running; `exit` and `net down` stop the spoofer first (it re-ARPs,
+so both caches heal), then remove Eve's iptables rules, the namespaces and the
+bridge. `stage 3` prints both fingerprints in the LOG pane. Missing key material
+(`keys/psk.bin` for 1a–1c, `keys/{alice,bob,eve}.pem` for stage 3) is generated
+automatically, as you.
 
 Why sudo once: stage 0 needs root, and Ubuntu caches sudo per terminal, so a
 tmux pane could not reuse your terminal's sudo. `./start` therefore runs the

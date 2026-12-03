@@ -186,19 +186,28 @@ server_pids() {
     [[ -n $roots ]] && descendants "$roots"
 }
 
-# The panes of the running stage: every pane of the session except the
-# control and log panes (so also the hidden plumbing window's).
+# The actor panes of the running stage: ALICE, EVE and BOB. NOT the hidden
+# plumbing (spoofer) window, which is part of the persistent network, nor the
+# control and log panes. These are the only panes `end` touches.
 stage_panes() {
     tm list-panes -s -t "$SESSION" -F '#{pane_id} #{@role}' 2>/dev/null \
-        | awk -v c="$CONTROL_PANE" '$1 != c && $2 != "control" && $2 != "log" { print $1 }'
+        | awk '$2 == "alice" || $2 == "eve" || $2 == "bob" { print $1 }'
 }
 
-# True if any stage is up: one was started and not ended, or its panes, its
-# plumbing window or the stage-0 namespaces are still there.
+# True if a stage (the three actors) is up: one was started and not ended, or
+# its ALICE/EVE/BOB panes are still there. The persistent stage-0 network
+# (namespaces + spoofer) is NOT a running stage; it outlives `end`.
 stage_running() {
     [[ -n $CUR_STAGE ]] && return 0
     [[ -n $(stage_panes) ]] && return 0
-    stage0_net_up
+    return 1
+}
+
+# True if the ARP spoofer is alive: its window exists and its process has not
+# exited (remain-on-exit keeps a dead window around).
+spoofer_alive() {
+    tm list-windows -t "$SESSION" -F '#{window_name}' 2>/dev/null | grep -qx plumbing || return 1
+    ! pane_dead "$SESSION:plumbing"
 }
 
 # Stop the stage-0 ARP spoofer first, if it runs, and give it ~2 s to re-ARP
@@ -215,38 +224,92 @@ stop_spoofer() {
     return 0
 }
 
+# Pids of the actor panes (ALICE/EVE/BOB) and their descendants, so `end` can
+# reap exactly those without touching the spoofer (the plumbing window).
+actor_pids() {
+    local roots="" p pid
+    while read -r p; do
+        pid=$(tm display-message -p -t "$p" '#{pane_pid}' 2>/dev/null)
+        [[ -n $pid ]] && roots+=" $pid"
+    done < <(stage_panes)
+    # shellcheck disable=SC2086 # roots is a space-separated pid list
+    [[ -n $roots ]] && descendants $roots
+}
+
 # ---------------------------------------------------------------------------
-# end: tear the current stage down. Idempotent; the control pane stays.
-# Order (as in ./setup): spoofer Ctrl-C and wait, then Alice/Bob/Eve, then
-# Eve's iptables rules, then the namespaces and bridge.
+# end: stop ONLY the three actors (ALICE/EVE/BOB). The persistent stage-0
+# network — namespaces, Eve's iptables rules and the ARP spoofer — stays up so
+# the next stage can reuse it; `exit` or `net down` tears it down. Idempotent.
 # ---------------------------------------------------------------------------
 # Progress goes to the LOG pane; the prompt only says "nothing is running.".
 end_stage() {
-    local quiet=${1:-} did=0 panes pids p
-    stop_spoofer tm
-
+    local quiet=${1:-} panes pids p
     mapfile -t panes < <(stage_panes)
     if [[ ${#panes[@]} -gt 0 ]]; then
         log "closing the ALICE, EVE and BOB panes"
-        mapfile -t pids < <(server_pids tm)
+        mapfile -t pids < <(actor_pids)
         for p in "${panes[@]}"; do tm kill-pane -t "$p" 2>/dev/null; done
         [[ ${#pids[@]} -gt 0 ]] && reap "${pids[@]}"
-        did=1
-    fi
-
-    if stage0_net_up; then
-        log "removing Eve's iptables rules, the namespaces and the bridge"
-        stage0_net_down
-        did=1
     fi
 
     [[ -n $CONTROL_PANE ]] && tm select-pane -t "$CONTROL_PANE" 2>/dev/null
-    if [[ $did -eq 1 || -n $CUR_STAGE ]]; then
+    if [[ ${#panes[@]} -gt 0 || -n $CUR_STAGE ]]; then
         log "ended${CUR_STAGE:+ stage $CUR_STAGE ($CUR_BEAT)}."
+        if [[ -z $quiet ]] && stage0_net_up; then
+            log "network stays up (spoofer still running); 'exit' tears it down"
+        fi
     elif [[ -z $quiet ]]; then
         say "nothing is running."
     fi
     CUR_STAGE="" CUR_BEAT="" CUR_FAILED=""
+}
+
+# ---------------------------------------------------------------------------
+# The persistent stage-0 network: bring it up on the first real stage, verify
+# and reuse it on later ones, and tear it down on `exit` / `net down`. These
+# run inside the launch subshell (set -euo pipefail), so a failed probe (die)
+# ends only that launch and is reported at the prompt.
+# ---------------------------------------------------------------------------
+# Verify the network still intercepts before a reused stage: the spoofer alive
+# and Alice's cache still pointing 10.0.0.2 at Eve (and Bob's 10.0.0.1, cheap).
+# Restart the spoofer if it died.
+verify_network() {
+    if spoofer_alive; then
+        note "spoofer still running"
+    else
+        log "spoofer is not running; restarting it"
+        tm kill-window -t "$SESSION:plumbing" 2>/dev/null || true
+        start_spoofer
+    fi
+    note "verifying Alice's cache still points 10.0.0.2 at Eve ($EVE_MAC)"
+    wait_poison
+    local nb
+    nb=$(as_root ip netns exec bob ip neigh show 10.0.0.1 2>/dev/null || true)
+    if [[ $nb == *"$EVE_MAC"* ]]; then
+        note "Bob's cache also points 10.0.0.1 at Eve"
+    else
+        note "Bob's cache for 10.0.0.1 not poisoned yet (the spoofer refreshes it)"
+    fi
+}
+
+# Ensure the network is up: bring it up fresh, or reuse and verify it.
+network_ensure() {
+    if stage0_net_up; then
+        log "network already up; reusing it"
+        verify_network
+    else
+        network_up
+    fi
+}
+
+# Tear the network down in the safe order: Ctrl-C the spoofer and wait for it
+# to re-ARP both sides (stop_spoofer logs "spoofer: restored ..."), then Eve's
+# iptables rules, the namespaces and the bridge.
+network_down() {
+    stop_spoofer tm
+    tm kill-window -t "$SESSION:plumbing" 2>/dev/null || true
+    log "removing Eve's iptables rules, the namespaces and the bridge"
+    stage0_net_down
 }
 
 # ---------------------------------------------------------------------------
@@ -296,7 +359,7 @@ cmd_stage() {
     fi
     beats=$(valid_beats "$stage")
     if [[ -z $beats ]]; then
-        err "unknown stage '$stage'. stages: 0 0-local 1a 1b 1c 2 3"
+        err "unknown stage '$stage'. stages: 0 1a 1b 1c 2 3 (append -local for the localhost fallback, e.g. 1c-local)"
         return
     fi
     beat=${beat:-${beats%% *}}
@@ -317,10 +380,22 @@ cmd_stage() {
         return
     fi
 
-    if [[ $stage != 0 ]] && ss -ltnH '( sport = :9000 or sport = :9001 )' | grep -q .; then
-        err "port 9000 or 9001 is already in use (an old ./setup demo? run ./setup down):"
-        ss -ltnpH '( sport = :9000 or sport = :9001 )' | awk '{ print "  " $4, $6 }'
-        return
+    # Ports-in-use check. A -local stage uses the root namespace's
+    # 127.0.0.1:9000/9001 (so it is independent of the stage-0 network); a real
+    # stage uses :9000 in ns bob and :9001 in ns eve, which only matters if the
+    # network is already up (reused).
+    if is_local_stage "$stage"; then
+        if ss -ltnH '( sport = :9000 or sport = :9001 )' | grep -q .; then
+            err "port 9000 or 9001 is already in use (an old ./setup demo? run ./setup down):"
+            ss -ltnpH '( sport = :9000 or sport = :9001 )' | awk '{ print "  " $4, $6 }'
+            return
+        fi
+    elif stage0_net_up; then
+        if as_root ip netns exec bob ss -ltnH 'sport = :9000' 2>/dev/null | grep -q . \
+            || as_root ip netns exec eve ss -ltnH 'sport = :9001' 2>/dev/null | grep -q .; then
+            err "port 9000 (ns bob) or 9001 (ns eve) is still in use from a previous stage — type 'end' first"
+            return
+        fi
     fi
 
     # The launch's own output (progress, key generation, fingerprints, and
@@ -330,11 +405,12 @@ cmd_stage() {
     LAST_ERROR=$(mktemp)
     (
         set -euo pipefail
-        if [[ $stage == 0 ]]; then
-            command -v iptables >/dev/null || die "iptables not found — install it: sudo apt install iptables"
-            launch_stage0 "$beat"
-        else
+        if is_local_stage "$stage"; then
             launch_localhost "$stage" "$beat"
+        else
+            command -v iptables >/dev/null || die "iptables not found — install it: sudo apt install iptables"
+            network_ensure
+            launch_real_actors "$stage" "$beat"
         fi
         tm select-pane -t "$ALICE_PANE"
     ) >>"${LOG_FILE:-/dev/stdout}" 2>&1
@@ -373,25 +449,49 @@ cmd_clear() {
     return 0
 }
 
+# net down: tear the persistent stage-0 network down when no stage is running.
+cmd_net() {
+    if [[ ${1:-} != down ]]; then
+        err "usage: net down   (tears the stage-0 network down; only when no stage is running)"
+        return
+    fi
+    if stage_running; then
+        err "a stage is still running — type 'end' first, then 'net down'"
+        return
+    fi
+    if ! stage0_net_up; then
+        say "no network is up."
+        return
+    fi
+    log ""
+    log "== $(date +%H:%M:%S) net down =="
+    network_down >>"${LOG_FILE:-/dev/stdout}" 2>&1
+    say "network is down."
+}
+
 cmd_help() {
     cat <<'EOF'
 commands:
   stage <code> [beat]   start a stage (one at a time: 'end' the running one first)
-  end                   stop the running stage
+  end                   stop the running stage (the stage-0 network stays up)
+  net down              tear the stage-0 network down (only when no stage runs)
   clear                 clear this pane and the LOG pane
-  exit | quit | Ctrl-D  end, close the console, back to your terminal
+  exit | quit | Ctrl-D  end, tear the network down, back to your terminal
   help                  this list
 
+Every stage runs over the REAL path by default (namespaces + ARP spoof); the
+network comes up on the first stage and stays up until 'exit' (or 'net down').
+Append -local to any code for the localhost fallback (no network), e.g. 1c-local.
+
 stage    what it adds                              beats (first = default)
-  0        real interception (namespaces + ARP)    tamper passive
-  0-local  stage-0 attack on localhost             tamper passive
+  0        plaintext                               tamper passive
   1a       AES-CBC, pre-shared key                 tamper passive record
   1b       encrypt-then-MAC                        replay tamper reflect passive record
   1c       sequence numbers + direction            replay tamper reflect drop passive record
   2        X25519 key exchange                     mitm passive record
   3        signed handshake, pinned fingerprints   mitm mitm-own-key passive record
 
-examples: stage 0    stage 1c    stage 1c drop    stage 3 mitm-own-key
+examples: stage 0    stage 1c drop    stage 3 mitm-own-key    stage 2-local
 panes: click one, or Ctrl-b then an arrow key (Ctrl-b ↑ comes back here).
 progress and details: the LOG pane (top right).
 EOF
@@ -399,6 +499,12 @@ EOF
 
 cmd_exit() {
     end_stage quiet
+    # Tear the persistent stage-0 network down in the safe order (spoofer first,
+    # so both caches heal, then iptables, namespaces and bridge).
+    if stage0_net_up; then
+        say "tearing the network down (restoring the ARP caches); see the LOG pane."
+        network_down >>"${LOG_FILE:-/dev/stdout}" 2>&1
+    fi
     say "bye."
     [[ -n $LOG_FILE ]] && rm -f "$LOG_FILE"
     tm kill-server   # ends this pane too; ./start's attach then returns
@@ -446,6 +552,7 @@ repl() {
         case "${words[0]}" in
         stage) cmd_stage "${words[@]:1}" ;;
         end) end_stage ;;
+        net) cmd_net "${words[@]:1}" ;;
         clear) cmd_clear ;;
         exit | quit) cmd_exit ;;
         help | '?') cmd_help ;;
