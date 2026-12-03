@@ -56,8 +56,10 @@
             - Real systems use certificates, here we use fingerprints as a simplification
             - SHA-256 of eachother's public key, out of band
     - `stage 3`
-        - `stage 3` : Alice and Bob close connection with due to a  bad signature immediately (signature not forgeable)
-        - `stage 3 mitm-own-key` : Alice and Bob close connection with due to a  fingerprint mismatch (SHA-256 Collision Resistant)
+        - `stage 3` : Alice and Bob close connection with due to a bad signature immediately (signature not forgeable)
+            - This is the exact same attack that caused the full regression in stage 2.
+        - `stage 3 mitm-own-key` : Alice and Bob close connection with due to a fingerprint mismatch (SHA-256 Collision Resistant)
+            - Eve attempts to adapt to the new scheme: the stage two attack plus dropping Bob's identity entirely.
         - `stage 3 passive` : Eve only has Alice and Bob's public keys. Have to break RSA-PSS to decrypt and previous work made it not-malleable. NOthing she can so
     - `end`
 - Whats not solved
