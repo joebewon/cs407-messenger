@@ -17,7 +17,7 @@
     - (a,b) Explain Bob and Alice's First Attempts
         - (a) Just AES-256 in CBC Mode with PKCS #7
             - Have to share a symmetric key ($k_e$) out of band
-            - KL Says CPA-Secure if AES is a PRF but its still malleable.
+            - KL Says CPA-Secure if AES is a PRP but its still malleable.
         - (b) AES-256 in CBC Mode with PKCS #7 and HMAC-SHA256 in Encrypt-then-Mac
             - Prevents Eve from changing the message
             - Doesn't prevents replay
@@ -46,8 +46,21 @@
 - Stage 3
     - The final fixable issue, Eve is still in the middle, and the the key exhange was done through her machine.
         - So, Alice and Bob never did a key exchange with eachother, and instead did it with Eve.
-        - All three have the same key.
         - Now we are back to stage 0, just with wasted computation
-    - 
+        - We need identity
+    - Three parts
+        - Long Term Idenity: RSA-PSS, 3072 bit
+            - public key pair for signature production
+        - Sign the handshake
+        - Identity Authentication
+            - Real systems use certificates, here we use fingerprints as a simplification
+            - SHA-256 of eachother's public key, out of band
     - `stage 3`
+        - `stage 3` : Alice and Bob close connection with due to a  bad signature immediately (signature not forgeable)
+        - `stage 3 mitm-own-key` : Alice and Bob close connection with due to a  fingerprint mismatch (SHA-256 Collision Resistant)
+        - `stage 3 passive` : Eve only has Alice and Bob's public keys. Have to break RSA-PSS to decrypt and previous work made it not-malleable. NOthing she can so
     - `end`
+- Whats not solved
+    - Eve can kill the connection herself
+    - Metadata still leaks (e.g. length). TLS 1.3 is the real world answer
+    - Stolen fingerprints. Need revocation (i.e. certs)
