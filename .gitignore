@@ -14,3 +14,6 @@ keys/
 
 # Eve's recordings (messenger eve --record)
 recordings/
+
+# Backup Demo Videos
+backup-recordings/
